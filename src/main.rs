@@ -6,10 +6,12 @@
 //! then the same cold reads, to show what many small commits cost later.
 //! See README.md for how to run it and how to add a backend.
 
-mod backend;
 mod backends;
+mod check;
 mod dataset;
 mod s3;
+mod storage;
+mod table_state;
 
 use std::time::Instant;
 
@@ -49,6 +51,14 @@ enum Cmd {
         /// keys, caches populated) and report the warm median.
         #[arg(long, default_value_t = 0)]
         warm: u32,
+    },
+    /// Use-case checks of the storage contract (commit retry, fencing, AS OF, deletes,
+    /// changes, reopen) on every backend, with timings.
+    Check {
+        #[arg(long, default_value = "")]
+        backends: String,
+        #[arg(long, default_value = "check")]
+        prefix: String,
     },
     /// Per backend: load, cold reads, `epochs` upsert epochs with a checkpoint each,
     /// then the same cold reads again.
@@ -147,6 +157,7 @@ async fn main() -> Result<()> {
         Cmd::All { common, backends: list, ops, reps, out, warm } => {
             all(&s3, &common, &list, &ops, reps, out.as_deref(), warm).await?
         }
+        Cmd::Check { backends: list, prefix } => check::run(&s3, &list, &prefix).await?,
         Cmd::Epochs { common, backends: list, epochs: n, updates, inserts, ops, reps, out } => {
             epochs::run(&s3, &common, &list, n, updates, inserts, &ops, reps, out.as_deref()).await?
         }
@@ -159,11 +170,23 @@ fn dataset(c: &Common) -> Dataset {
 }
 
 async fn load(s3: &S3Config, c: &Common) -> Result<()> {
-    let b = backends::make(&c.backend, s3, &format!("{}/{}", c.prefix, c.backend))?;
+    let b = backends::state(&c.backend, s3, &format!("{}/{}", c.prefix, c.backend))?;
     let ds = dataset(c);
     s3.reset_stats().await;
     let t = Instant::now();
-    b.load(&ds).await.with_context(|| format!("load {}", c.backend))?;
+    async {
+        b.create(&ds.table_def()).await?;
+        let mut st = b.open(None).await?;
+        for g in 0..ds.groups {
+            for batch in ds.group_batches(g) {
+                st.put(batch);
+            }
+        }
+        st.checkpoint(0).await?;
+        st.close().await
+    }
+    .await
+    .with_context(|| format!("load {}", c.backend))?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let stats = s3.stats().await;
     eprintln!("loaded {} rows into {} in {ms:.0} ms; requests {:?}", ds.rows, c.backend, stats);
@@ -178,12 +201,12 @@ async fn once(
     expect_rows: Option<u64>,
     warm: u32,
 ) -> Result<Measurement> {
-    let b = backends::make(&c.backend, s3, &format!("{}/{}", c.prefix, c.backend))?;
+    let b = backends::state(&c.backend, s3, &format!("{}/{}", c.prefix, c.backend))?;
     let ds = dataset(c);
     let expected = expect_rows.unwrap_or(ds.rows);
     s3.reset_stats().await;
     let t0 = Instant::now();
-    let opened = b.open().await.context("open")?;
+    let opened = b.open(None).await.context("open")?;
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let t1 = Instant::now();
     let rows_returned = run_op(opened.as_ref(), &ds, &c.backend, op, seed, expected).await?;
@@ -216,7 +239,7 @@ async fn once(
 
 /// Run one op and check its answer.
 async fn run_op(
-    opened: &dyn backend::Opened,
+    opened: &dyn storage::State,
     ds: &Dataset,
     backend: &str,
     op: &str,
@@ -224,14 +247,14 @@ async fn run_op(
     expected: u64,
 ) -> Result<u64> {
     if op == "scan" {
-        let n = opened.scan().await?;
+        let n = storage::rows(&opened.scan().await?);
         if n != expected {
             bail!("{backend}: scanned {n} rows, expected {expected}");
         }
         Ok(n)
     } else if let Some(n) = op.strip_prefix("lookup:") {
         let keys = ds.random_keys(n.parse()?, seed);
-        let found = opened.lookup(&keys).await?;
+        let found = storage::rows(&opened.get(&keys).await?);
         if found != keys.len() as u64 {
             bail!("{backend}: looked up {} keys, found {found}", keys.len());
         }
@@ -384,14 +407,15 @@ mod epochs {
             let (objects_before, _) = objects(s3, &prefix).await?;
             let before = reads(&exe, &cc, name, ops, reps, ds.rows).await?;
 
-            let backend = backends::make(name, s3, &prefix)?;
-            let mut writer = backend.writer().await.context("writer")?;
+            let backend = backends::state(name, s3, &prefix)?;
+            let mut writer = backend.open(None).await.context("open for writing")?;
             let mut mine = vec![];
             for e in 1..=n {
                 let rows = ds.epoch_batch(&ds.epoch_keys(e, updates, inserts), e);
                 s3.reset_stats().await;
                 let t = Instant::now();
-                writer.epoch(e, rows).await.with_context(|| format!("{name} epoch {e}"))?;
+                writer.put(rows);
+                writer.checkpoint(e).await.with_context(|| format!("{name} epoch {e}"))?;
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 let st = EpochStat { backend: name.clone(), epoch: e, ms, requests: s3.stats().await };
                 if e % 10 == 0 || e == 1 {

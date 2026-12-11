@@ -34,6 +34,10 @@ impl Dataset {
         s.repeat(self.payload / s.len() + 1)[..self.payload].to_string()
     }
 
+    pub fn table_def(&self) -> crate::storage::TableDef {
+        crate::storage::TableDef { schema: Self::schema(), buckets: self.groups }
+    }
+
     /// The rows of one key group, in batches of up to BATCH_ROWS rows.
     pub fn group_batches(&self, group: u32) -> Vec<RecordBatch> {
         let keys: Vec<i64> = (group as i64..self.rows as i64).step_by(self.groups as usize).collect();

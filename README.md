@@ -5,7 +5,8 @@ fresh process, opens a store that lives only in S3, does one operation and repor
 plus the S3 requests it made. It answers questions like "how long does a point lookup take
 from a cold start?" and "how many GETs does a full scan cost?" for different storage layouts.
 
-It ships with three backends over the same dataset:
+It ships with three backends over the same dataset, all behind the storage traits
+described below:
 
 | Backend | Layout |
 | --- | --- |
@@ -27,8 +28,8 @@ other keys, so caches are filled; the report shows the warm median and GETs per 
 `epochs` is the write workload: load, measure cold reads, run `--epochs` upsert epochs
 (`--updates` existing keys and `--inserts` new keys each, then a checkpoint), and measure the
 same cold reads again. It reports write latency, PUTs and GETs per epoch, object count
-before and after, and the read slowdown. Backends implement a third trait for it, `Writer`
-(`epoch` = upsert and make durable; `close`).
+before and after, and the read slowdown. An epoch is `State::put` then
+`State::checkpoint`.
 
 Every run checks its answer: a lookup must find all N keys and a scan must return every row.
 
@@ -66,28 +67,55 @@ writes under `{--prefix}/{backend}/` and deletes that prefix before loading.
 AWS_PROFILE=... AWS_REGION=eu-north-1 BENCH_BUCKET=my-scratch-bucket cargo run --release -- all
 ```
 
-## Adding a backend
+## The storage interfaces
 
-Implement two traits in `src/backend.rs` and register the name in `src/backends/mod.rs`:
+`src/storage.rs` holds the traits under test. They follow the storage interface
+proposal for spruit, cut down to what a benchmark needs (keys are `i64`; a filter is
+"these keys"):
 
 ```rust
-#[async_trait] pub trait Backend: Send + Sync {
-    async fn load(&self, ds: &Dataset) -> Result<()>;          // write the dataset
-    async fn open(&self) -> Result<Box<dyn Opened>>;          // cold open, timed as open_ms
-    async fn writer(&self) -> Result<Box<dyn Writer>>;        // for `epochs`
+trait TableStore { async fn create(&self, def: &TableDef); async fn open(&self) -> Arc<dyn Table>; }
+trait Table {
+    async fn head(&self) -> Option<Version>;
+    async fn stage(&self, rows: Vec<RecordBatch>) -> Staged;                  // files, not visible
+    async fn commit(&self, staged: Vec<Staged>, expected: Option<Version>, key: CommitKey) -> Version;
+    async fn plan(&self, at: ReadAt, keys: Option<&[i64]>) -> Vec<Split>;     // AS OF
+    async fn changes(&self, from: Version, to: Version) -> Vec<Split>;         // with weights
+    async fn read(&self, split: Split) -> Vec<RecordBatch>;
 }
-#[async_trait] pub trait Writer: Send {
-    async fn epoch(&mut self, epoch: u64, rows: RecordBatch) -> Result<()>; // upsert + checkpoint
-    async fn close(self: Box<Self>) -> Result<()>;
-}
-#[async_trait] pub trait Opened: Send + Sync {
-    async fn lookup(&self, keys: &[i64]) -> Result<u64>;      // rows found
-    async fn scan(&self) -> Result<u64>;                      // rows read
+trait StateStore { async fn create(&self, def: &TableDef); async fn open(&self, at: Option<CheckpointRef>) -> Box<dyn State>; }
+trait State {
+    async fn get(&self, keys: &[i64]) -> Vec<RecordBatch>;
+    async fn scan(&self) -> Vec<RecordBatch>;
+    fn put(&mut self, rows: RecordBatch);                                      // buffered
+    async fn checkpoint(&mut self, epoch: u64) -> CheckpointRef;
+    async fn close(self: Box<Self>);
 }
 ```
 
-Use `S3Config::object_store()` for an `object_store` client that already honours the endpoint
-and credentials. Heavy dependencies go behind a cargo feature, like `paimon` and `slatedb`.
+Rules: only `commit` makes data visible; a retried `CommitKey` returns the first
+commit's version; `expected = Some(v)` fails with `StorageError::Conflict` unless the
+head is still `v`; rows carry an optional `__weight` column (+1 adds, -1 removes, DBSP
+style). `TableState` (in `src/table_state.rs`) backs `State` with any `Table`: each
+checkpoint is one commit. That is how Paimon and Arrow files serve as state; SlateDB
+implements `State` directly.
+
+| Backend | `Table` | `State` |
+| --- | --- | --- |
+| `arrow-files` | Arrow IPC files per key group, versioned manifest written with S3 put-if-absent | via `TableState` |
+| `paimon` | Paimon primary-key table; weights become row kinds (`rowkind.field`) | via `TableState` |
+| `slatedb` | none | native, one database |
+
+`check` runs the contract as use cases against every backend and times them: commit and
+retry, a commit at a stale head, two writers racing for the same head, `AS OF` an older
+version, a delete by weight, the changelog between versions, and state reopened cold.
+
+## Adding a backend
+
+Implement `TableStore` + `Table` (a table format) or `StateStore` + `State` (a state
+store) and register it in `src/backends/mod.rs`. Use `S3Config::object_store()` for an
+`object_store` client that already honours the endpoint and credentials. Heavy
+dependencies go behind a cargo feature, like `paimon` and `slatedb`.
 
 ## Results so far
 
