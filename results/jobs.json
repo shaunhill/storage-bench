@@ -1,0 +1,79 @@
+{
+  "host": {
+    "arch": "x86_64",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpus": 4,
+    "disk": "271 GB",
+    "kernel": "6.18.44-fc-v1523",
+    "kind": "container (shared host; other tenants may add noise)",
+    "memory_gb": 16.868691968,
+    "os": "Ubuntu 24.04.5 LTS",
+    "storage": "local S3 simulator (moto) on the same machine: 20.0 ms per GET/HEAD, 30.0 ms per PUT, 20.0 ms other, 80.0 MB/s per GET (0 = unlimited)"
+  },
+  "jobs": [
+    {
+      "backend": "arrow-files",
+      "change_rows_per_step": 1952.3809523809523,
+      "changes_ms_median": 98.8837,
+      "checkpoint_ms_median": 681.3717310000001,
+      "correct": "pass",
+      "lookup_ms_median": 655.740466,
+      "restart_cursor_ms": 110.565339,
+      "restart_open_ms": 30.701876,
+      "resumed_at": 10,
+      "source": "arrow-files",
+      "source_note": "",
+      "step_ms_median": 1421.854542,
+      "step_ms_p95": 2133.102965,
+      "steps": 21
+    },
+    {
+      "backend": "paimon",
+      "change_rows_per_step": 1952.3809523809523,
+      "changes_ms_median": 330.02275,
+      "checkpoint_ms_median": 1654.6785819999998,
+      "correct": "pass",
+      "lookup_ms_median": 922.472613,
+      "restart_cursor_ms": 711.973701,
+      "restart_open_ms": 125.369806,
+      "resumed_at": 10,
+      "source": "paimon",
+      "source_note": "",
+      "step_ms_median": 2942.818267,
+      "step_ms_p95": 3669.220926,
+      "steps": 21
+    },
+    {
+      "backend": "paimon-cached",
+      "change_rows_per_step": 1952.3809523809523,
+      "changes_ms_median": 208.561942,
+      "checkpoint_ms_median": 1149.789475,
+      "correct": "pass",
+      "lookup_ms_median": 317.212685,
+      "restart_cursor_ms": 583.6590160000001,
+      "restart_open_ms": 154.319433,
+      "resumed_at": 10,
+      "source": "paimon-cached",
+      "source_note": "",
+      "step_ms_median": 1666.148799,
+      "step_ms_p95": 1850.0055889999999,
+      "steps": 21
+    },
+    {
+      "backend": "slatedb",
+      "change_rows_per_step": 1952.3809523809523,
+      "changes_ms_median": 93.924094,
+      "checkpoint_ms_median": 38.874972,
+      "correct": "pass",
+      "lookup_ms_median": 7.73948,
+      "restart_cursor_ms": 0.094195,
+      "restart_open_ms": 894.593946,
+      "resumed_at": 10,
+      "source": "arrow-files",
+      "source_note": "slatedb has no change feed (it keeps current values only, no versions to read changes from), so the source is arrow-files and slatedb holds the job's state",
+      "step_ms_median": 140.518709,
+      "step_ms_p95": 147.747425,
+      "steps": 21
+    }
+  ]
+}

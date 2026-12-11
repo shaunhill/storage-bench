@@ -1,7 +1,3 @@
-//! Keyed state kept in a table: `get` and `scan` read the table, `put` buffers rows,
-//! and each `checkpoint` is one commit. This is how Paimon (or plain files) would back
-//! operator state without a separate store.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -13,7 +9,6 @@ use futures::{stream, StreamExt, TryStreamExt};
 
 use crate::storage::{CheckpointRef, CommitKey, Filter, ReadAt, State, StateStore, Table, TableDef, TableStore, Version};
 
-/// Splits read at once.
 pub const READS_IN_FLIGHT: usize = 32;
 
 pub struct TableState<S: TableStore> {
@@ -50,7 +45,6 @@ struct OpenTableState {
 }
 
 impl OpenTableState {
-    /// Plan, read and drop the rows `keep` rejects (a split can hold other keys).
     async fn read(&self, filter: &Filter, keep: impl Fn(i64) -> bool) -> Result<Vec<RecordBatch>> {
         let splits = self.table.plan(self.read_at, filter).await?;
         let batches = read_all(self.table.as_ref(), splits).await?;

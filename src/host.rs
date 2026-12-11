@@ -1,8 +1,3 @@
-//! The machine a run used, recorded with its results. Hardware and OS only: no host
-//! name, user name, IP address or path, because results are published.
-//!
-//! `BENCH_HOST_KIND` overrides the detected kind (for example "laptop, M3 Pro").
-
 use std::process::Command;
 
 use serde::Serialize;
@@ -79,7 +74,6 @@ pub async fn describe(s3: &S3Config) -> Host {
             mem_kb * 1024.0 / 1e9,
         )
     };
-    // Size and type of the filesystem the run writes to; no device or mount path.
     let disk = run("df", &["-kP", "."])
         .and_then(|d| {
             let kb: f64 = d.lines().nth(1)?.split_whitespace().nth(1)?.parse().ok()?;

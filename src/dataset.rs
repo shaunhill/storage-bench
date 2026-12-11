@@ -1,9 +1,3 @@
-//! The keyed dataset every backend stores: the shape of operator state or a
-//! materialized view keyed by an id.
-//!
-//! Columns: `key` i64 (unique, 0..rows), `count` i64, `total` f64, `payload` utf8.
-//! Rows are assigned to `groups` key groups by `key % groups`.
-
 use std::sync::Arc;
 
 use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
@@ -35,10 +29,9 @@ impl Dataset {
     }
 
     pub fn table_def(&self) -> crate::storage::TableDef {
-        crate::storage::TableDef { schema: Self::schema(), buckets: self.groups }
+        crate::storage::TableDef { key_groups: self.groups }
     }
 
-    /// The rows of one key group, in batches of up to BATCH_ROWS rows.
     pub fn group_batches(&self, group: u32) -> Vec<RecordBatch> {
         let keys: Vec<i64> = (group as i64..self.rows as i64).step_by(self.groups as usize).collect();
         keys.chunks(BATCH_ROWS as usize).map(|k| self.batch(k)).collect()
@@ -48,7 +41,6 @@ impl Dataset {
         self.batch_with_count(keys, |k| k % 1000)
     }
 
-    /// The rows written by epoch `epoch` of an upsert run: `count` is the epoch.
     pub fn epoch_batch(&self, keys: &[i64], epoch: u64) -> RecordBatch {
         self.batch_with_count(keys, |_| epoch as i64)
     }
@@ -66,8 +58,6 @@ impl Dataset {
         .expect("valid batch")
     }
 
-    /// The keys of epoch `epoch` (from 1) of an upsert run: `updates` distinct existing
-    /// keys, then `inserts` new keys after every key written before.
     pub fn epoch_keys(&self, epoch: u64, updates: usize, inserts: usize) -> Vec<i64> {
         let mut keys = self.random_keys(updates, 1_000_000 + epoch);
         let first = self.rows as i64 + (epoch as i64 - 1) * inserts as i64;
@@ -75,7 +65,6 @@ impl Dataset {
         keys
     }
 
-    /// n distinct random keys, the same for a given seed.
     pub fn random_keys(&self, n: usize, seed: u64) -> Vec<i64> {
         let mut rng = StdRng::seed_from_u64(seed);
         sample(&mut rng, self.rows as usize, n.min(self.rows as usize))

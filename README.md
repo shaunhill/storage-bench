@@ -1,17 +1,18 @@
 # storage-bench
 
-A small, reusable benchmark for **cold reads from object storage**. Each measurement runs in a
+A small, reusable benchmark for **storage on object storage**: cold and warm reads, repeated
+writes with checkpoints, and a streaming job with a cursor. Each read measurement runs in a
 fresh process, opens a store that lives only in S3, does one operation and reports wall time
-plus the S3 requests it made. It answers questions like "how long does a point lookup take
-from a cold start?" and "how many GETs does a full scan cost?" for different storage layouts.
+plus the S3 requests it made. Every report starts with the machine and storage it ran on.
 
-It ships with three backends over the same dataset, all behind the storage traits
-described below:
+It ships with four backends over the same dataset, all behind the storage traits described
+below:
 
 | Backend | Layout |
 | --- | --- |
 | `arrow-files` | One Arrow IPC file per key group plus a JSON index. The baseline: no format, whole-file GETs. |
 | `paimon` | An Apache Paimon primary-key table (filesystem catalog) via [`paimon-rust`](https://crates.io/crates/paimon) 0.5. |
+| `paimon-cached` | The same, with `paimon-rust`'s own local block cache on for every file type (in memory, 1 GB). |
 | `slatedb` | A [SlateDB](https://slatedb.io) key-value store (LSM on object storage) 0.18. |
 
 ## Dataset and operations
@@ -21,6 +22,7 @@ bytes per row, default 100), split into `--groups` key groups (default 16). Oper
 
 - `scan` reads every row.
 - `lookup:N` fetches N random existing keys (seeded, so every backend gets the same keys).
+- `range:N` reads N consecutive keys.
 
 `--warm N` repeats the operation N more times in the same process after the cold one, with
 other keys, so caches are filled; the report shows the warm median and GETs per warm op.
@@ -31,7 +33,25 @@ same cold reads again. It reports write latency, PUTs and GETs per epoch, object
 before and after, and the read slowdown. An epoch is `State::put` then
 `State::checkpoint`.
 
-Every run checks its answer: a lookup must find all N keys and a scan must return every row.
+`jobs` is the streaming workload. A source table gets a base load, then versions of updates,
+inserts and deletes. A job reads the changes one version at a time, looks up each changed
+key's previous row in its state, keeps a running total, and checkpoints its state with its
+cursor. Half-way it crashes with one version applied but not checkpointed, then a new job
+reopens the state cold and resumes from the cursor. The end state must match the source.
+
+`check` runs the storage contract as use cases (see below).
+
+Every run checks its answer: a lookup must find all N keys, a range all N rows, and a scan
+every row.
+
+## Machine details
+
+Every report starts with the machine and the storage it ran on: whether it is a container,
+VM or local machine, OS, kernel, CPU model and count, RAM, disk size, and the simulator's
+latency settings or the AWS region. `storage-bench host` prints the same as JSON, and
+`all` and `epochs` write it beside their results as `<out>.host.json`. Set `BENCH_HOST_KIND`
+to describe your machine in your own words (for example `"laptop, M3 Pro"`). Host names,
+user names, IP addresses, paths and endpoint URLs are never recorded.
 
 ## Running locally against a simulated S3
 
@@ -69,9 +89,8 @@ AWS_PROFILE=... AWS_REGION=eu-north-1 BENCH_BUCKET=my-scratch-bucket cargo run -
 
 ## The storage interfaces
 
-`src/storage.rs` holds the traits under test. They follow the storage interface
-proposal for spruit, cut down to what a benchmark needs (keys are `i64`; a filter is
-"these keys"):
+`src/storage.rs` holds the traits under test, kept to what a benchmark needs (keys are
+`i64`; a filter is "these keys" or "this key range"):
 
 ```rust
 trait TableStore { async fn create(&self, def: &TableDef); async fn open(&self) -> Arc<dyn Table>; }

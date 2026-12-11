@@ -1,7 +1,3 @@
-//! Backends. To add one: write a module with a type that implements
-//! `crate::storage::TableStore` (a table format) or `crate::storage::StateStore` (a
-//! state store), then add it to `names`, `state` and, for a table, `table`.
-
 pub mod arrow_files;
 #[cfg(feature = "paimon")]
 pub mod paimon_table;
@@ -26,8 +22,6 @@ pub fn names() -> Vec<&'static str> {
     v
 }
 
-/// The backend as keyed state. A table format backs state through `TableState`.
-/// `prefix` is this backend's own directory in the bucket.
 pub fn state(name: &str, s3: &S3Config, prefix: &str) -> Result<Box<dyn StateStore>> {
     let writer = "bench".to_string();
     Ok(match name {
@@ -42,7 +36,6 @@ pub fn state(name: &str, s3: &S3Config, prefix: &str) -> Result<Box<dyn StateSto
     })
 }
 
-/// The backend as a table, if it is a table format.
 pub fn table(name: &str, s3: &S3Config, prefix: &str) -> Result<Option<Box<dyn TableStore>>> {
     Ok(match name {
         "arrow-files" => Some(Box::new(arrow_files::ArrowFiles::new(s3, prefix)?)),
@@ -54,7 +47,6 @@ pub fn table(name: &str, s3: &S3Config, prefix: &str) -> Result<Option<Box<dyn T
     })
 }
 
-/// Delete everything under `prefix`.
 pub async fn clear(store: &dyn object_store::ObjectStore, prefix: &str) -> Result<()> {
     use futures::TryStreamExt;
     let p = object_store::path::Path::from(prefix);

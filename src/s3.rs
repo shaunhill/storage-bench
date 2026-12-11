@@ -1,12 +1,3 @@
-//! Where the bucket is, and the request counters of the local S3 simulator.
-//!
-//! Environment:
-//!   BENCH_BUCKET              bucket name (required)
-//!   AWS_REGION                region (default us-east-1)
-//!   AWS_ENDPOINT_URL          S3-compatible endpoint; unset means real AWS S3
-//!   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
-//!   BENCH_STATS_URL           the simulator's base URL for /__stats; unset means none
-
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -55,7 +46,6 @@ impl S3Config {
         })
     }
 
-    /// An object_store client for this bucket, for backends that use object_store.
     pub fn object_store(&self) -> Result<Arc<dyn object_store::ObjectStore>> {
         let mut b = AmazonS3Builder::from_env().with_bucket_name(&self.bucket).with_region(&self.region);
         if let Some(e) = &self.endpoint {
@@ -64,7 +54,6 @@ impl S3Config {
         Ok(Arc::new(b.build()?))
     }
 
-    /// What the bucket is, for reports: no endpoint URL or credentials.
     pub async fn describe(&self) -> String {
         if let Some(url) = &self.stats_url {
             let cfg = async {

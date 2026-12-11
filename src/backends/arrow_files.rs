@@ -1,13 +1,3 @@
-//! Plain Arrow IPC files with a versioned manifest: the simplest `Table`.
-//!
-//! - `stage` writes one file per key group (bucket) with a `__weight` column.
-//! - `commit` writes manifest `v/<version>.json` with put-if-absent (S3 conditional
-//!   write), so two writers cannot both commit the same version: that is the fencing.
-//!   The manifest records each writer's last commit key, so a retry is found.
-//! - A read of a key group fetches its files whole and merges them: the newest row of
-//!   a key wins, and a row with weight -1 removes the key. Nothing compacts, so every
-//!   commit adds files that later reads must merge.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 use std::sync::Arc;
@@ -40,15 +30,35 @@ impl ArrowFiles {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+struct GroupFile {
+    group: u32,
+    path: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct LastCommit {
+    seq: u64,
+    version: Version,
+}
+
+#[derive(PartialEq)]
+enum Put {
+    Written,
+    /// Another writer created this version first.
+    Taken,
+}
+
+fn group_of(key: i64, groups: u32) -> u32 {
+    (key as u64 % groups as u64) as u32
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 struct Manifest {
     version: Version,
-    buckets: u32,
-    /// Per bucket, its files oldest first.
+    key_groups: u32,
     files: Vec<Vec<String>>,
-    /// Files this version added, as (bucket, path).
-    added: Vec<(u32, String)>,
-    /// Per writer: its last commit's seq and version.
-    commits: BTreeMap<String, (u64, Version)>,
+    added: Vec<GroupFile>,
+    commits: BTreeMap<String, LastCommit>,
 }
 
 fn encode(batches: &[RecordBatch]) -> Result<Vec<u8>> {
@@ -69,8 +79,8 @@ impl TableStore for ArrowFiles {
         super::clear(self.store.as_ref(), &self.prefix).await?;
         let m = Manifest {
             version: 0,
-            buckets: def.buckets,
-            files: vec![vec![]; def.buckets as usize],
+            key_groups: def.key_groups,
+            files: vec![vec![]; def.key_groups as usize],
             added: vec![],
             commits: BTreeMap::new(),
         };
@@ -84,9 +94,7 @@ impl TableStore for ArrowFiles {
 }
 
 enum ArrowSplit {
-    /// A key group's files, oldest first: read merged.
     Merge(Vec<String>),
-    /// One file of a commit: read as written, with weights.
     Raw(String),
 }
 
@@ -95,12 +103,11 @@ impl ArrowFiles {
         Path::from(format!("{}/v/{v:020}.json", self.prefix))
     }
 
-    /// False if the version exists already.
-    async fn put_manifest(&self, m: &Manifest) -> Result<bool> {
+    async fn put_manifest(&self, m: &Manifest) -> Result<Put> {
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
         match self.store.put_opts(&self.manifest_path(m.version), PutPayload::from(serde_json::to_vec(m)?), opts).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::AlreadyExists { .. }) | Err(object_store::Error::Precondition { .. }) => Ok(false),
+            Ok(_) => Ok(Put::Written),
+            Err(object_store::Error::AlreadyExists { .. }) | Err(object_store::Error::Precondition { .. }) => Ok(Put::Taken),
             Err(e) => Err(e.into()),
         }
     }
@@ -143,7 +150,6 @@ impl ArrowFiles {
     }
 }
 
-/// Newest row per key wins; weight -1 removes the key.
 fn merge(files: Vec<Vec<RecordBatch>>) -> Result<Vec<RecordBatch>> {
     let batches: Vec<RecordBatch> = files.into_iter().flatten().collect();
     let mut latest: HashMap<i64, (usize, u32)> = HashMap::new();
@@ -173,7 +179,7 @@ impl Table for ArrowFiles {
     }
 
     async fn stage(&self, rows: Vec<RecordBatch>) -> Result<Staged> {
-        let buckets = self.manifest(0).await?.buckets;
+        let groups = self.manifest(0).await?.key_groups;
         let rows: Vec<RecordBatch> = rows.iter().map(with_weight).collect();
         let mut written = vec![];
         if rows.is_empty() {
@@ -181,27 +187,27 @@ impl Table for ArrowFiles {
         }
         let all = concat_batches(&rows[0].schema(), &rows)?;
         let keys = all.column(0).as_primitive::<Int64Type>();
-        for g in 0..buckets {
-            let mask = keys.iter().map(|k| k.map(|k| (k as u64 % buckets as u64) as u32 == g)).collect();
+        for g in 0..groups {
+            let mask = keys.iter().map(|k| k.map(|k| group_of(k, groups) == g)).collect();
             let part = filter_record_batch(&all, &mask)?;
             if part.num_rows() == 0 {
                 continue;
             }
             let path = format!("{}/d/{}.arrow", self.prefix, uuid::Uuid::new_v4());
             self.store.put(&Path::from(path.clone()), PutPayload::from(encode(&[part])?)).await?;
-            written.push((g, path));
+            written.push(GroupFile { group: g, path });
         }
         Ok(Staged(Box::new(written)))
     }
 
     async fn commit(&self, staged: Vec<Staged>, expected: Option<Version>, key: CommitKey) -> Result<Version> {
-        let added: Vec<(u32, String)> = staged
+        let added: Vec<GroupFile> = staged
             .into_iter()
-            .flat_map(|s| *s.0.downcast::<Vec<(u32, String)>>().expect("arrow-files staged"))
+            .flat_map(|s| *s.0.downcast::<Vec<GroupFile>>().expect("arrow-files staged"))
             .collect();
         loop {
             let cur = self.at(ReadAt::Latest).await?;
-            if let Some((seq, v)) = cur.commits.get(&key.writer) {
+            if let Some(LastCommit { seq, version: v }) = cur.commits.get(&key.writer) {
                 if *seq == key.seq {
                     return Ok(*v);
                 }
@@ -215,12 +221,12 @@ impl Table for ArrowFiles {
             }
             let mut next = cur.clone();
             next.version = cur.version + 1;
-            for (g, p) in &added {
-                next.files[*g as usize].push(p.clone());
+            for f in &added {
+                next.files[f.group as usize].push(f.path.clone());
             }
             next.added = added.clone();
-            next.commits.insert(key.writer.clone(), (key.seq, next.version));
-            if self.put_manifest(&next).await? {
+            next.commits.insert(key.writer.clone(), LastCommit { seq: key.seq, version: next.version });
+            if self.put_manifest(&next).await? == Put::Written {
                 return Ok(next.version);
             }
             if expected.is_some() {
@@ -231,10 +237,9 @@ impl Table for ArrowFiles {
 
     async fn plan(&self, at: ReadAt, filter: &Filter) -> Result<Vec<Split>> {
         let m = self.at(at).await?;
-        // Keys are spread over groups by hash, so only a key list prunes groups.
         let groups: BTreeSet<u32> = match filter {
-            Filter::Keys(k) => k.iter().map(|k| (*k as u64 % m.buckets as u64) as u32).collect(),
-            _ => (0..m.buckets).collect(),
+            Filter::Keys(k) => k.iter().map(|k| group_of(*k, m.key_groups)).collect(),
+            _ => (0..m.key_groups).collect(),
         };
         Ok(groups
             .into_iter()
@@ -246,8 +251,8 @@ impl Table for ArrowFiles {
     async fn changes(&self, from: Version, to: Version) -> Result<Vec<Split>> {
         let mut out = vec![];
         for v in from + 1..=to {
-            for (_, p) in self.manifest(v).await?.added {
-                out.push(Split(Box::new(ArrowSplit::Raw(p))));
+            for f in self.manifest(v).await?.added {
+                out.push(Split(Box::new(ArrowSplit::Raw(f.path))));
             }
         }
         Ok(out)

@@ -1,11 +1,3 @@
-//! storage-bench: compare storage engines on cold reads from S3-compatible storage.
-//!
-//! Every backend stores the same keyed dataset and answers the same three questions
-//! from a fresh process (empty caches): open, look up N random keys, scan everything.
-//! `epochs` adds a write workload: repeated upsert epochs with a checkpoint each,
-//! then the same cold reads, to show what many small commits cost later.
-//! See README.md for how to run it and how to add a backend.
-
 mod backends;
 mod check;
 mod dataset;
@@ -153,10 +145,8 @@ struct Measurement {
     total_ms: f64,
     rows_returned: u64,
     requests: Option<s3::Stats>,
-    /// Median of the warm repeats, if any.
     #[serde(default)]
     warm_ms: Option<f64>,
-    /// Requests of all warm repeats together.
     #[serde(default)]
     warm_requests: Option<s3::Stats>,
     #[serde(default)]
@@ -283,7 +273,6 @@ async fn once(
     })
 }
 
-/// Run one op and check its answer.
 async fn run_op(
     opened: &dyn storage::State,
     ds: &Dataset,
@@ -356,7 +345,6 @@ async fn all(
     Ok(())
 }
 
-/// One cold measurement in a fresh process: nothing cached in memory.
 async fn cold(
     exe: &std::path::Path,
     c: &Common,
@@ -397,6 +385,13 @@ mod epochs {
     }
 
     #[derive(Serialize, Debug, Clone)]
+    pub struct ReadChange {
+        pub op: String,
+        pub before_ms: f64,
+        pub after_ms: f64,
+    }
+
+    #[derive(Serialize, Debug, Clone)]
     pub struct Summary {
         pub backend: String,
         pub epochs: u64,
@@ -408,8 +403,7 @@ mod epochs {
         pub objects_before: usize,
         pub objects_after: usize,
         pub mb_after: f64,
-        /// (op, total ms median before, after)
-        pub reads: Vec<(String, f64, f64)>,
+        pub reads: Vec<ReadChange>,
     }
 
     async fn objects(s3: &S3Config, prefix: &str) -> Result<(usize, u64)> {
@@ -501,7 +495,11 @@ mod epochs {
                 objects_before,
                 objects_after,
                 mb_after: bytes_after as f64 / 1e6,
-                reads: before.into_iter().zip(after).map(|((op, b), (_, a))| (op, b, a)).collect(),
+                reads: before
+                    .into_iter()
+                    .zip(after)
+                    .map(|((op, before_ms), (_, after_ms))| ReadChange { op, before_ms, after_ms })
+                    .collect(),
             });
             stats.extend(mine);
         }
@@ -532,7 +530,7 @@ mod epochs {
         }
         out += "\n| Backend | Op | Cold total ms before | after | Slowdown |\n| --- | --- | --- | --- | --- |\n";
         for m in s {
-            for (op, b, a) in &m.reads {
+            for ReadChange { op, before_ms: b, after_ms: a } in &m.reads {
                 out += &format!("| {} | {op} | {b:.1} | {a:.1} | {:.1}× |\n", m.backend, a / b);
             }
         }

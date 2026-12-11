@@ -1,15 +1,3 @@
-//! Apache Paimon primary-key table through `paimon-rust`, with a filesystem catalog on
-//! the bucket. Buckets are the dataset's key groups.
-//!
-//! - Weights become Paimon row kinds through `rowkind.field = __kind` (+I or -D).
-//! - `commit` uses `filter_and_commit_with_identifier`: commit user = writer,
-//!   identifier = seq, so a retry is filtered out. The expected-head check runs just
-//!   before the commit; `paimon-rust` 0.5 keeps its atomic version
-//!   (`commit_if_latest_snapshot`) crate-private, so a race between the check and the
-//!   commit is not caught here.
-//! - `plan` at a version reads with `scan.snapshot-id`; `changes` is an incremental
-//!   delta scan. Splits are read one per call, so callers can read them in parallel.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -33,8 +21,7 @@ pub struct PaimonTable {
 }
 
 impl PaimonTable {
-    /// `cache`: turn on paimon-rust's own local block cache (in memory) for these file
-    /// types (`local-cache.whitelist`: `meta`, `data`, `global-index` or `*`).
+    /// `cache` is paimon-rust's `local-cache.whitelist`: `meta`, `data`, `global-index` or `*`.
     pub fn with_cache(s3: &S3Config, prefix: &str, cache: &str) -> Self {
         let mut t = Self::new(s3, prefix);
         t.options.push(("local-cache.enabled".into(), "true".into()));
@@ -94,7 +81,7 @@ impl TableStore for PaimonTable {
             .column("payload", DataType::VarChar(VarCharType::string_type()))
             .column(KIND, DataType::VarChar(VarCharType::string_type()))
             .primary_key(["key"])
-            .option("bucket", def.buckets.to_string())
+            .option("bucket", def.key_groups.to_string())
             .option("rowkind.field", KIND)
             .build()?;
         catalog.create_table(&ident(), schema, false).await?;
@@ -116,7 +103,7 @@ enum PaimonSplit {
     Delta(DataSplit),
 }
 
-/// Our weight column becomes the `__kind` column Paimon reads row kinds from.
+// Paimon reads row kinds (`+I`, `-D`) from the column named by `rowkind.field`.
 fn to_paimon(batch: &RecordBatch) -> Result<RecordBatch> {
     let kinds: StringArray = weights(batch).iter().map(|w| Some(if *w > 0 { "+I" } else { "-D" })).collect();
     let base = crate::storage::without_weight(batch);
@@ -127,7 +114,6 @@ fn to_paimon(batch: &RecordBatch) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), cols)?)
 }
 
-/// Drop `__kind`; keep it as a weight when `weighted`.
 fn from_paimon(batch: &RecordBatch, weighted: bool) -> Result<RecordBatch> {
     let Ok(i) = batch.schema().index_of(KIND) else { return Ok(batch.clone()) };
     let mut b = batch.clone();
@@ -151,7 +137,6 @@ impl OpenTable {
         Ok(self.table.snapshot_manager().get_latest_snapshot_id().await?.map(|v| v as Version))
     }
 
-    /// The version of the newest snapshot, if `key` made it.
     async fn made_by(&self, key: &CommitKey) -> Result<Option<Version>> {
         Ok(self
             .table
@@ -182,6 +167,7 @@ impl Table for OpenTable {
         if let Some(v) = self.made_by(&key).await? {
             return Ok(v);
         }
+        // paimon-rust 0.5 keeps `commit_if_latest_snapshot` crate-private, so a commit racing this check is not caught.
         if expected.is_some() {
             let found = self.latest().await?;
             if found != expected {

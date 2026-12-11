@@ -1,7 +1,3 @@
-//! Use-case checks of the storage contract in `storage.rs`, run against every backend.
-//! Each check prints pass or fail and how long it took, so the same cases double as
-//! small benchmarks of commit, AS OF, delete and changelog paths.
-
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;

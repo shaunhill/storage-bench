@@ -1,11 +1,3 @@
-//! SlateDB: an embedded LSM key-value store whose files live in the bucket. It
-//! implements `State` only: it is a state store, not a table format.
-//! Key = the 8-byte big-endian key; value = count, total (little-endian), payload.
-//! `open` opens the database as its writer, as the worker that owns the state would;
-//! SlateDB fences an older writer itself. A checkpoint is a WAL flush. Opening at an
-//! older checkpoint is not implemented here (SlateDB has checkpoints and a reader for
-//! them; the benchmark always opens the latest state).
-
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -42,7 +34,9 @@ impl StateStore for SlateKv {
         Ok(())
     }
 
-    async fn open(&self, _at: Option<CheckpointRef>) -> Result<Box<dyn State>> {
+    // SlateDB's Db::open fences any older writer of the same database.
+    async fn open(&self, at: Option<CheckpointRef>) -> Result<Box<dyn State>> {
+        anyhow::ensure!(at.is_none(), "slatedb backend opens only the latest state, not checkpoint {at:?}");
         let db = Db::open(self.prefix.clone(), self.store.clone()).await?;
         Ok(Box::new(OpenKv { db: Arc::new(db), buffer: vec![] }))
     }
@@ -53,6 +47,15 @@ struct OpenKv {
     buffer: Vec<RecordBatch>,
 }
 
+/// Big-endian with the sign bit flipped, so byte order is numeric order.
+fn encode_key(k: i64) -> [u8; 8] {
+    ((k as u64) ^ (1 << 63)).to_be_bytes()
+}
+
+fn decode_key(b: &[u8]) -> Result<i64> {
+    Ok((u64::from_be_bytes(b[..8].try_into()?) ^ (1 << 63)) as i64)
+}
+
 fn encode(count: i64, total: f64, payload: &str) -> Vec<u8> {
     let mut v = Vec::with_capacity(16 + payload.len());
     v.extend_from_slice(&count.to_le_bytes());
@@ -61,7 +64,6 @@ fn encode(count: i64, total: f64, payload: &str) -> Vec<u8> {
     v
 }
 
-/// Rows from (key, value) pairs.
 fn decode(rows: Vec<(i64, bytes::Bytes)>) -> Result<RecordBatch> {
     let keys = Int64Array::from(rows.iter().map(|r| r.0).collect::<Vec<_>>());
     let counts = Int64Array::from(rows.iter().map(|r| i64::from_le_bytes(r.1[0..8].try_into().unwrap())).collect::<Vec<_>>());
@@ -82,7 +84,7 @@ impl OpenKv {
         let mut out = vec![];
         let mut rows = vec![];
         while let Some(kv) = it.next().await? {
-            let key = i64::from_be_bytes(kv.key[..8].try_into()?);
+            let key = decode_key(&kv.key)?;
             rows.push((key, kv.value));
             if rows.len() == 8192 {
                 out.push(decode(std::mem::take(&mut rows))?);
@@ -99,7 +101,7 @@ impl State for OpenKv {
         let found: Vec<Option<(i64, bytes::Bytes)>> = stream::iter(keys.to_vec())
             .map(|k| {
                 let db = self.db.clone();
-                async move { Ok::<_, anyhow::Error>(db.get(k.to_be_bytes()).await?.map(|v| (k, v))) }
+                async move { Ok::<_, anyhow::Error>(db.get(encode_key(k)).await?.map(|v| (k, v))) }
             })
             .buffer_unordered(64)
             .try_collect()
@@ -112,8 +114,7 @@ impl State for OpenKv {
     }
 
     async fn range(&self, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
-        // Big-endian i64 bytes sort like the numbers for keys >= 0.
-        self.scan_keys(lo.to_be_bytes().to_vec()..hi.to_be_bytes().to_vec()).await
+        self.scan_keys(encode_key(lo).to_vec()..encode_key(hi).to_vec()).await
     }
 
     fn put(&mut self, rows: RecordBatch) {
@@ -129,7 +130,7 @@ impl State for OpenKv {
             let totals = batch.column(2).as_primitive::<Float64Type>();
             let payloads = batch.column(3).as_string::<i32>();
             for i in 0..batch.num_rows() {
-                let key = keys.value(i).to_be_bytes();
+                let key = encode_key(keys.value(i));
                 if w[i] > 0 {
                     wb.put(key, encode(counts.value(i), totals.value(i), payloads.value(i)));
                 } else {
