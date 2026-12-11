@@ -90,23 +90,24 @@ AWS_PROFILE=... AWS_REGION=eu-north-1 BENCH_BUCKET=my-scratch-bucket cargo run -
 ## The storage interfaces
 
 `src/storage.rs` holds the traits under test, kept to what a benchmark needs (keys are
-`i64`; a filter is "these keys" or "this key range"):
+`i64`; `Filter` is all rows, these keys, or a key range; every method returns `Result`):
 
 ```rust
 trait TableStore { async fn create(&self, def: &TableDef); async fn open(&self) -> Arc<dyn Table>; }
 trait Table {
     async fn head(&self) -> Option<Version>;
-    async fn stage(&self, rows: Vec<RecordBatch>) -> Staged;                  // files, not visible
+    async fn stage(&self, rows: Vec<RecordBatch>) -> Staged;
     async fn commit(&self, staged: Vec<Staged>, expected: Option<Version>, key: CommitKey) -> Version;
-    async fn plan(&self, at: ReadAt, keys: Option<&[i64]>) -> Vec<Split>;     // AS OF
-    async fn changes(&self, from: Version, to: Version) -> Vec<Split>;         // with weights
+    async fn plan(&self, at: ReadAt, filter: &Filter) -> Vec<Split>;
+    async fn changes(&self, from: Version, to: Version) -> Vec<Split>;
     async fn read(&self, split: Split) -> Vec<RecordBatch>;
 }
 trait StateStore { async fn create(&self, def: &TableDef); async fn open(&self, at: Option<CheckpointRef>) -> Box<dyn State>; }
 trait State {
     async fn get(&self, keys: &[i64]) -> Vec<RecordBatch>;
     async fn scan(&self) -> Vec<RecordBatch>;
-    fn put(&mut self, rows: RecordBatch);                                      // buffered
+    async fn range(&self, lo: i64, hi: i64) -> Vec<RecordBatch>;
+    fn put(&mut self, rows: RecordBatch);
     async fn checkpoint(&mut self, epoch: u64) -> CheckpointRef;
     async fn close(self: Box<Self>);
 }
@@ -138,53 +139,108 @@ dependencies go behind a cargo feature, like `paimon` and `slatedb`.
 
 ## Results so far
 
-Tables are in [`results/`](results/). Both runs are on the simulator, so treat the numbers as
-relative, not as real S3 latencies. Medians of total cold time (open + operation):
+Current results are in [`results/traits/`](results/traits/); each file starts with the machine
+and storage it ran on, and each `.jsonl` has a `.host.json` beside it. Files directly in
+`results/` predate the traits and are kept for history.
 
-| Op | arrow-files | paimon | slatedb |
+All runs so far are on a 4-CPU cloud container (Intel Xeon @ 2.10 GHz, 16.9 GB RAM,
+Ubuntu 24.04) against the S3 simulator on the same machine at 20 ms per GET, 30 ms per PUT
+and 80 MB/s per GET. Read the numbers as relative. They are not real S3 latencies, the host is
+shared, and backends ran one after another, not interleaved.
+
+### What each backend can do
+
+Each row is a use case the harness exercises end to end (`check` and `jobs`). "Not
+possible" says why.
+
+| Use case | arrow-files | paimon / paimon-cached | slatedb |
 | --- | --- | --- | --- |
-| lookup:1 (200k rows, 20 ms/request) | 49 ms | 270 ms | 703 ms |
-| lookup:100 | 90 ms | 1,284 ms | 1,231 ms |
-| lookup:1000 | 88 ms | 1,291 ms | 5,365 ms |
-| scan | 86 ms | 965 ms | 184 s |
+| Point lookups | yes | yes | yes |
+| Key range read | yes; reads every key group | yes; reads every bucket | yes; native ordered scan |
+| Full scan | yes | yes | yes, but slow on defaults (see below) |
+| Atomic commit, retry with the same key | yes | yes | not applicable: no `Table` |
+| Commit at a stale head is refused | yes | yes, but the check is not atomic | not applicable |
+| Two writers race, exactly one wins | yes (S3 put-if-absent) | **fails**: both commits land. `paimon-rust` 0.5 keeps its atomic "commit if latest" call private | single writer by design; a newer writer fences the old one (not exercised here) |
+| `AS OF` an older version | yes | yes (`scan.snapshot-id`) | not wired up: SlateDB has checkpoints and a reader, but this backend refuses `open(Some(..))` |
+| Delete by weight -1 | yes | yes (row kind -D) | yes |
+| Change feed between versions (streaming source) | yes | yes (incremental delta scan) | **not possible**: SlateDB keeps current values only, so there are no versions to read changes from |
+| Job state with checkpoints, cursor resume after a crash | yes | yes | yes |
+
+### Streaming job with a cursor (`jobs`)
+
+20,000 source rows, then 20 versions of 900 updates, 100 inserts and 50 deletes. The job
+reads one version's changes per step, applies them to keyed state, checkpoints state and
+cursor together, crashes after half the steps and resumes from its cursor. Every backend
+produced the right final state. SlateDB has no change feed, so its job reads changes from
+`arrow-files` and keeps only its state in SlateDB. One run per backend, so these are single
+measurements of 21 steps each, not repeated runs.
+
+| Backend | Step ms (median) | Step p95 | Read changes ms | State lookup ms | Checkpoint ms | Reopen ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| arrow-files | 1,422 | 2,133 | 99 | 656 | 681 | 31 |
+| paimon | 2,943 | 3,669 | 330 | 923 | 1,655 | 125 |
+| paimon-cached | 1,666 | 1,850 | 209 | 317 | 1,150 | 154 |
+| slatedb | 141 | 148 | 94 | 7.7 | 39 | 895 |
+
+SlateDB is the fast state store once open: a checkpoint is one PUT. Using a table format as
+state costs a commit per checkpoint and a planned read per lookup.
+
+### Reads (`all`, 200,000 rows, 16 key groups)
+
+5 cold runs per cell, each in a fresh process, then 5 warm repeats in the same process.
+Totals are open + operation. The slowest cold run stayed within 10% of the median in every
+cell except SlateDB lookups (up to 12%).
+
+| Op | arrow-files | paimon | paimon-cached | slatedb |
+| --- | --- | --- | --- | --- |
+| lookup:1, cold / warm ms | 136 / 106 | 336 / 205 | 414 / 105 | 777 / 31 |
+| lookup:100 | 200 / 169 | 419 / 239 | 481 / 127 | 1,547 / 690 |
+| lookup:1000 | 196 / 165 | 416 / 242 | 478 / 132 | 6,804 / 3,758 |
+| range:1000 | 194 / 159 | 413 / 236 | 466 / 122 | 1,923 / 1,106 |
+| scan | 177 / 149 | 408 / 226 | 453 / 111 | not run (minutes on defaults) |
+| Cold GETs for lookup:100 | 17 | 39 | 23 | 150 |
 
 What the requests show:
 
-- **Paimon reads files one after another.** 54 GETs take about 1.2 s, roughly one request
-  latency each, while `arrow-files` issues its 17 GETs in parallel. Paimon reads far fewer bytes
-  (5.8 MB against 25.6 MB) because it prunes by bucket and reads column chunks; parallel split
-  reads would close most of the gap.
-- **SlateDB's cold open costs about 600 ms** (manifest, WAL replay, ~30 requests) because the
-  backend opens a writer. A read-only `DbReader` and a block cache are the obvious next tests.
-  Its scan with default settings makes thousands of small sequential GETs.
-- **Whole-file GETs win while files are small.** With 80 MB/s per request and 500k rows
-  (`results/run2-…`), arrow-files rises to 110–190 ms and would keep growing with data size;
-  Paimon's byte count grows more slowly.
+- **Paimon reads splits in parallel now.** `TableState` reads 32 splits at a time; before
+  the traits, `paimon-rust` read one file after another and lookup:100 took 1.3 s.
+- **The Paimon cache works on warm reads.** paimon-cached drops to about 1 GET per warm
+  operation and is the fastest warm reader for 100 keys or more. Cold, it costs about 25 ms
+  more to open.
+- **Neither table format prunes multi-key lookups.** 100 keys touch every key group or bucket,
+  so lookup:100, lookup:1000, range:1000 and scan cost the same. Only lookup:1 prunes.
+- **SlateDB is one GET per key that misses its cache.** Its open is 670–780 ms (the backend
+  opens a writer and replays the WAL), and lookup:1000 makes about 1,000 GETs in sequence.
+  Its warm single-key lookup is the fastest of all at 31 ms.
 
-Warm reads (`results/run3-*`, 200k rows, medians, cold / warm):
+### Writes over 50 epochs (`epochs`, 100,000 rows)
 
-| Op | arrow-files | paimon | slatedb |
-| --- | --- | --- | --- |
-| lookup:1 | 70 / 46 ms | 276 / 208 ms | 658 / 28 ms |
-| lookup:100 | 101 / 73 ms | 1,394 / 909 ms | 1,416 / 482 ms |
-| lookup:1000 | 96 / 71 ms | 1,384 / 912 ms | 5,154 / 3,011 ms |
-| scan | 108 / 79 ms | 1,053 / 566 ms | not run (184 s cold) |
+Each epoch upserts 1,800 existing keys, inserts 200 new ones and checkpoints. Write times
+are over the 50 epochs of one run; the lookups are 5 cold runs before and after.
 
-`paimon-rust` has no read cache, so warm lookups still make 8 to 37 GETs. SlateDB's block
-cache makes a repeated single-key lookup cheap, but random keys still cost about one GET each.
+| Backend | Write ms (median) | p95 | PUTs / GETs per epoch | Objects before → after | lookup:100 cold ms before → after |
+| --- | --- | --- | --- | --- | --- |
+| arrow-files | 667 | 678 | 17 / 2 | 18 → 868 | 157 → 2,738 |
+| paimon | 2,122 | 2,753 | 37 / 66 | 41 → 1,041 | 397 → 5,754 |
+| paimon-cached | 1,204 | 1,253 | 37 / 9 | 41 → 1,041 | 444 → 3,517 |
+| slatedb | 42 | 45 | 1 / 0.4 | 17 → 100 | 1,110 → 1,071 |
 
-Write workload (`results/run4-*`, 100k rows, 50 epochs of 1,800 updates and 200 inserts):
+- **Nothing compacts, so reads decay.** `arrow-files` writes one file per key group per
+  epoch, and Paimon adds 20 files per epoch; after 50 epochs a 100-key lookup reads hundreds
+  of small files. `paimon-rust` 0.5 has a separate compaction API that this benchmark does not
+  call yet.
+- **Paimon's write time grows without the cache** (1.3 s at epoch 1, 2.8 s at epoch 50)
+  (66 GETs per commit; growing metadata reads are the likely cause, not yet confirmed). With the
+  cache it stays flat at about 1.2 s.
+- **SlateDB stays flat**: one PUT per checkpoint, and a 100-key lookup costs the same
+  after 50 epochs.
 
-| | arrow-files | paimon | slatedb |
-| --- | --- | --- | --- |
-| Write per epoch (median) | 65 ms | 5.5 s (0.8 s at epoch 1, 9.4 s at 50) | 39 ms |
-| PUTs / GETs per epoch | 2 / 0 | 54 / 295 | 1 / 0.4 |
-| Objects before → after | 17 → 67 | 41 → 1,523 | 13 → 91 |
-| lookup:100 before → after | 82 → 185 ms | 1.3 → 5.3 s | 1.0 → 0.9 s |
-| scan before → after | 87 → 184 ms | 1.0 → 4.1 s | 86 → 147 s |
+### Caveats
 
-The Paimon writer here never compacts (`paimon-rust` 0.5 has a separate compaction API that
-this benchmark does not call yet), so files and write time grow every epoch.
-
-Caveats: moto adds its own overhead per request; latency and bandwidth are simulated; SlateDB
-and Paimon run with default settings; only one dataset shape is tested.
+- Simulator only: moto adds its own overhead per request; latency and bandwidth are simulated.
+- Paimon is untuned: no compaction during writes, 16 fixed buckets, default file sizes.
+- SlateDB runs on defaults: block size, cache and prefetch are untuned, and the backend opens a
+  writer even for reads.
+- One dataset shape (i64 key, 100-byte payload).
+- Next: a real S3 run on a stated machine, Paimon compaction every K epochs, SlateDB's
+  read-only `DbReader`, and key pruning for multi-key lookups.
