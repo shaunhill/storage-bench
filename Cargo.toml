@@ -1,0 +1,32 @@
+[package]
+name = "storage-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Cold-read benchmark for storage engines on S3-compatible object storage"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Arrow major version must match what paimon uses.
+arrow-array = "59"
+arrow-schema = "59"
+arrow-ipc = "59"
+arrow-select = "59"
+
+# Backends. Each is optional so a new backend can be added without the others.
+paimon = { version = "0.5.0", features = ["storage-s3"], optional = true }
+slatedb = { version = "0.18.1", features = ["aws"], optional = true }
+object_store = { version = "0.14", features = ["aws"] }
+
+[features]
+default = ["paimon", "slatedb"]
