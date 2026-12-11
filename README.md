@@ -225,11 +225,11 @@ are over the 50 epochs of one run; the lookups are 5 cold runs before and after.
 | paimon-cached | 1,204 | 1,253 | 37 / 9 | 41 → 1,041 | 444 → 3,517 |
 | slatedb | 42 | 45 | 1 / 0.4 | 17 → 100 | 1,110 → 1,071 |
 
-- **Nothing compacts, so reads decay.** `arrow-files` writes one file per key group per
+- **The table formats never compact here, so reads decay.** `arrow-files` writes one file per key group per
   epoch, and Paimon adds 20 files per epoch; after 50 epochs a 100-key lookup reads hundreds
   of small files. `paimon-rust` 0.5 has a separate compaction API that this benchmark does not
   call yet.
-- **Paimon's write time grows without the cache** (1.3 s at epoch 1, 2.8 s at epoch 50)
+- **Paimon's write time grows without the cache** from 1.3 s at epoch 1 to 2.8 s at epoch 50
   (66 GETs per commit; growing metadata reads are the likely cause, not yet confirmed). With the
   cache it stays flat at about 1.2 s.
 - **SlateDB stays flat**: one PUT per checkpoint, and a 100-key lookup costs the same
