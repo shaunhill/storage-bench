@@ -11,7 +11,7 @@ use arrow_array::{cast::AsArray, types::Int64Type, Int64Array, RecordBatch};
 
 use crate::dataset::Dataset;
 use crate::s3::S3Config;
-use crate::storage::{rows, with_weight, CommitKey, ReadAt, StorageError, Table, WEIGHT};
+use crate::storage::{rows, with_weight, CommitKey, Filter, ReadAt, StorageError, Table, WEIGHT};
 use crate::table_state::read_all;
 use crate::{backends, storage};
 
@@ -49,7 +49,7 @@ fn counts_of(batches: &[RecordBatch], k: i64) -> Vec<i64> {
 }
 
 async fn get(t: &dyn Table, at: ReadAt, keys: &[i64]) -> Result<Vec<RecordBatch>> {
-    read_all(t, t.plan(at, Some(keys)).await?).await
+    read_all(t, t.plan(at, &Filter::Keys(keys.to_vec())).await?).await
 }
 
 fn removal(ds: &Dataset, k: i64) -> RecordBatch {
@@ -76,7 +76,7 @@ async fn table_cases(name: &str, s3: &S3Config, prefix: &str, out: &mut Vec<Outc
             let v = t.commit(vec![again], None, key("w1", 1)).await?;
             ensure!(v == v1, "retry gave version {v}, first commit {v1}");
             ensure!(t.head().await? == Some(v1), "retry moved the head");
-            ensure!(rows(&read_all(t.as_ref(), t.plan(ReadAt::Latest, None).await?).await?) == ROWS, "row count");
+            ensure!(rows(&read_all(t.as_ref(), t.plan(ReadAt::Latest, &Filter::All).await?).await?) == ROWS, "row count");
             Ok(())
         })
         .await,
@@ -111,7 +111,7 @@ async fn table_cases(name: &str, s3: &S3Config, prefix: &str, out: &mut Vec<Outc
             let s = t.stage(vec![removal(&ds, 1)]).await?;
             v3 = t.commit(vec![s], Some(v2), key("w1", 3)).await?;
             ensure!(counts_of(&get(t.as_ref(), ReadAt::Latest, &[1]).await?, 1).is_empty(), "key 1 still there");
-            let n = rows(&read_all(t.as_ref(), t.plan(ReadAt::Latest, None).await?).await?);
+            let n = rows(&read_all(t.as_ref(), t.plan(ReadAt::Latest, &Filter::All).await?).await?);
             ensure!(n == ROWS - 1, "scan returned {n} rows");
             Ok(())
         })
@@ -156,7 +156,7 @@ async fn state_cases(name: &str, s3: &S3Config, prefix: &str, out: &mut Vec<Outc
     let ds = Dataset { rows: ROWS, payload: 100, groups: 4 };
     store.create(&ds.table_def()).await?;
     out.push(
-        time(name, "state: checkpoint, reopen cold, read back", async {
+        time(name, "state: checkpoint, reopen cold, get, scan, range", async {
             let mut st = store.open(None).await?;
             st.put(ds.batch(&(0..ROWS as i64).collect::<Vec<_>>()));
             st.checkpoint(1).await?;
@@ -168,6 +168,7 @@ async fn state_cases(name: &str, s3: &S3Config, prefix: &str, out: &mut Vec<Outc
             ensure!(counts_of(&st.get(&[5]).await?, 5) == vec![42], "update lost");
             ensure!(rows(&st.get(&[6]).await?) == 0, "delete lost");
             ensure!(rows(&st.scan().await?) == ROWS - 1, "scan count");
+            ensure!(rows(&st.range(100, 200).await?) == 100, "range 100..200");
             st.close().await
         })
         .await,

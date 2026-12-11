@@ -9,6 +9,8 @@
 mod backends;
 mod check;
 mod dataset;
+mod host;
+mod jobs;
 mod s3;
 mod storage;
 mod table_state;
@@ -60,6 +62,28 @@ enum Cmd {
         #[arg(long, default_value = "check")]
         prefix: String,
     },
+    /// A streaming job with a cursor on each backend: changes in, state lookups,
+    /// checkpoints, a crash half-way and a resume; checked against the source.
+    Jobs {
+        #[arg(long, default_value = "")]
+        backends: String,
+        #[arg(long, default_value_t = 20_000)]
+        rows: u64,
+        #[arg(long, default_value_t = 20)]
+        epochs: u64,
+        #[arg(long, default_value_t = 900)]
+        updates: usize,
+        #[arg(long, default_value_t = 100)]
+        inserts: usize,
+        #[arg(long, default_value_t = 50)]
+        deletes: usize,
+        #[arg(long, default_value = "jobs")]
+        prefix: String,
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Print the machine and storage description that reports include.
+    Host,
     /// Per backend: load, cold reads, `epochs` upsert epochs with a checkpoint each,
     /// then the same cold reads again.
     Epochs {
@@ -89,7 +113,7 @@ enum Cmd {
         /// Comma-separated backends; empty means all.
         #[arg(long, default_value = "")]
         backends: String,
-        #[arg(long, default_value = "scan,lookup:1,lookup:100,lookup:1000")]
+        #[arg(long, default_value = "scan,lookup:1,lookup:100,lookup:1000,range:1000")]
         ops: String,
         #[arg(long, default_value_t = 5)]
         reps: u64,
@@ -157,7 +181,29 @@ async fn main() -> Result<()> {
         Cmd::All { common, backends: list, ops, reps, out, warm } => {
             all(&s3, &common, &list, &ops, reps, out.as_deref(), warm).await?
         }
-        Cmd::Check { backends: list, prefix } => check::run(&s3, &list, &prefix).await?,
+        Cmd::Check { backends: list, prefix } => {
+            println!("{}", host::describe(&s3).await.markdown());
+            check::run(&s3, &list, &prefix).await?
+        }
+        Cmd::Host => println!("{}", serde_json::to_string_pretty(&host::describe(&s3).await)?),
+        Cmd::Jobs { backends: list, rows, epochs, updates, inserts, deletes, prefix, out } => {
+            let names: Vec<String> = if list.is_empty() {
+                backends::names().iter().map(|s| s.to_string()).collect()
+            } else {
+                list.split(',').map(str::to_string).collect()
+            };
+            let ds = Dataset { rows, payload: 100, groups: 16 };
+            let mut reports = vec![];
+            for name in &names {
+                eprintln!("jobs: {name}");
+                reports.push(jobs::run_one(&s3, name, &prefix, &ds, epochs, updates, inserts, deletes).await?);
+            }
+            let host = host::describe(&s3).await;
+            if let Some(path) = out {
+                std::fs::write(path, serde_json::to_string_pretty(&serde_json::json!({"host": host, "jobs": reports}))?)?;
+            }
+            println!("{}\n{}", host.markdown(), jobs::markdown(&reports, epochs, updates, inserts, deletes, rows));
+        }
         Cmd::Epochs { common, backends: list, epochs: n, updates, inserts, ops, reps, out } => {
             epochs::run(&s3, &common, &list, n, updates, inserts, &ops, reps, out.as_deref()).await?
         }
@@ -252,6 +298,14 @@ async fn run_op(
             bail!("{backend}: scanned {n} rows, expected {expected}");
         }
         Ok(n)
+    } else if let Some(n) = op.strip_prefix("range:") {
+        let n: i64 = n.parse()?;
+        let lo = (seed as i64 * 7919) % (ds.rows as i64 - n).max(1);
+        let found = storage::rows(&opened.range(lo, lo + n).await?);
+        if found != n as u64 {
+            bail!("{backend}: range of {n} keys returned {found}");
+        }
+        Ok(found)
     } else if let Some(n) = op.strip_prefix("lookup:") {
         let keys = ds.random_keys(n.parse()?, seed);
         let found = storage::rows(&opened.get(&keys).await?);
@@ -294,7 +348,11 @@ async fn all(
         let lines: Vec<String> = results.iter().map(|m| serde_json::to_string(m).unwrap()).collect();
         std::fs::write(path, lines.join("\n") + "\n")?;
     }
-    println!("{}", report::markdown(&results));
+    let host = host::describe(s3).await;
+    if let Some(path) = out {
+        std::fs::write(format!("{path}.host.json"), serde_json::to_string_pretty(&host)?)?;
+    }
+    println!("{}\n{}", host.markdown(), report::markdown(&results));
     Ok(())
 }
 
@@ -452,7 +510,11 @@ mod epochs {
             lines.extend(summaries.iter().map(|m| serde_json::to_string(m).unwrap()));
             std::fs::write(path, lines.join("\n") + "\n")?;
         }
-        println!("{}", markdown(&summaries, updates, inserts));
+        let host = host::describe(s3).await;
+        if let Some(path) = out {
+            std::fs::write(format!("{path}.host.json"), serde_json::to_string_pretty(&host)?)?;
+        }
+        println!("{}\n{}", host.markdown(), markdown(&summaries, updates, inserts));
         Ok(())
     }
 

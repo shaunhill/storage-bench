@@ -11,7 +11,7 @@ use arrow_select::filter::filter_record_batch;
 use async_trait::async_trait;
 use futures::{stream, StreamExt, TryStreamExt};
 
-use crate::storage::{CheckpointRef, CommitKey, ReadAt, State, StateStore, Table, TableDef, TableStore, Version};
+use crate::storage::{CheckpointRef, CommitKey, Filter, ReadAt, State, StateStore, Table, TableDef, TableStore, Version};
 
 /// Splits read at once.
 pub const READS_IN_FLIGHT: usize = 32;
@@ -49,6 +49,21 @@ struct OpenTableState {
     writer: String,
 }
 
+impl OpenTableState {
+    /// Plan, read and drop the rows `keep` rejects (a split can hold other keys).
+    async fn read(&self, filter: &Filter, keep: impl Fn(i64) -> bool) -> Result<Vec<RecordBatch>> {
+        let splits = self.table.plan(self.read_at, filter).await?;
+        let batches = read_all(self.table.as_ref(), splits).await?;
+        batches
+            .iter()
+            .map(|b| {
+                let mask = b.column(0).as_primitive::<Int64Type>().iter().map(|k| k.map(&keep)).collect();
+                Ok(filter_record_batch(b, &mask)?)
+            })
+            .collect()
+    }
+}
+
 pub async fn read_all(table: &dyn Table, splits: Vec<crate::storage::Split>) -> Result<Vec<RecordBatch>> {
     let parts: Vec<Vec<RecordBatch>> = stream::iter(splits)
         .map(|s| table.read(s))
@@ -61,22 +76,17 @@ pub async fn read_all(table: &dyn Table, splits: Vec<crate::storage::Split>) -> 
 #[async_trait]
 impl State for OpenTableState {
     async fn get(&self, keys: &[i64]) -> Result<Vec<RecordBatch>> {
-        let splits = self.table.plan(self.read_at, Some(keys)).await?;
-        let batches = read_all(self.table.as_ref(), splits).await?;
-        // A split can hold other keys of the same files.
         let wanted: HashSet<i64> = keys.iter().copied().collect();
-        batches
-            .iter()
-            .map(|b| {
-                let mask = b.column(0).as_primitive::<Int64Type>().iter().map(|k| k.map(|k| wanted.contains(&k))).collect();
-                Ok(filter_record_batch(b, &mask)?)
-            })
-            .collect()
+        self.read(&Filter::Keys(keys.to_vec()), |k| wanted.contains(&k)).await
     }
 
     async fn scan(&self) -> Result<Vec<RecordBatch>> {
-        let splits = self.table.plan(self.read_at, None).await?;
+        let splits = self.table.plan(self.read_at, &Filter::All).await?;
         read_all(self.table.as_ref(), splits).await
+    }
+
+    async fn range(&self, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
+        self.read(&Filter::Range(lo, hi), |k| lo <= k && k < hi).await
     }
 
     fn put(&mut self, rows: RecordBatch) {

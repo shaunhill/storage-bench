@@ -42,6 +42,25 @@ pub enum ReadAt {
     Version(Version),
 }
 
+/// Which rows a read wants, by key.
+#[derive(Clone, Debug)]
+pub enum Filter {
+    All,
+    Keys(Vec<i64>),
+    /// `lo <= key < hi`.
+    Range(i64, i64),
+}
+
+impl Filter {
+    pub fn keeps(&self, k: i64) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Keys(ks) => ks.contains(&k),
+            Filter::Range(lo, hi) => *lo <= k && k < *hi,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("commit conflict: expected head {expected:?}, found {found:?}")]
@@ -75,8 +94,9 @@ pub trait Table: Send + Sync {
     /// Write files. Nothing is visible yet.
     async fn stage(&self, rows: Vec<RecordBatch>) -> Result<Staged>;
     async fn commit(&self, staged: Vec<Staged>, expected: Option<Version>, key: CommitKey) -> Result<Version>;
-    /// Read work for the table at a version, for these keys or all.
-    async fn plan(&self, at: ReadAt, keys: Option<&[i64]>) -> Result<Vec<Split>>;
+    /// Read work for the table at a version. Splits may hold rows the filter drops;
+    /// callers filter again.
+    async fn plan(&self, at: ReadAt, filter: &Filter) -> Result<Vec<Split>>;
     /// The rows committed after `from` up to `to`, with weights.
     async fn changes(&self, from: Version, to: Version) -> Result<Vec<Split>>;
     async fn read(&self, split: Split) -> Result<Vec<RecordBatch>>;
@@ -101,6 +121,8 @@ pub trait State: Send + Sync {
     async fn get(&self, keys: &[i64]) -> Result<Vec<RecordBatch>>;
     /// Every current row.
     async fn scan(&self) -> Result<Vec<RecordBatch>>;
+    /// The current rows with `lo <= key < hi`.
+    async fn range(&self, lo: i64, hi: i64) -> Result<Vec<RecordBatch>>;
     /// Buffer rows (with an optional weight column) until the next checkpoint.
     fn put(&mut self, rows: RecordBatch);
     /// Make every put durable.

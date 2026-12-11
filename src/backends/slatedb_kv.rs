@@ -73,6 +73,26 @@ fn decode(rows: Vec<(i64, bytes::Bytes)>) -> Result<RecordBatch> {
     )?)
 }
 
+impl OpenKv {
+    async fn scan_keys<R>(&self, range: R) -> Result<Vec<RecordBatch>>
+    where
+        R: slatedb::ByteRangeBounds + Send,
+    {
+        let mut it = self.db.scan(range).await?;
+        let mut out = vec![];
+        let mut rows = vec![];
+        while let Some(kv) = it.next().await? {
+            let key = i64::from_be_bytes(kv.key[..8].try_into()?);
+            rows.push((key, kv.value));
+            if rows.len() == 8192 {
+                out.push(decode(std::mem::take(&mut rows))?);
+            }
+        }
+        out.push(decode(rows)?);
+        Ok(out)
+    }
+}
+
 #[async_trait]
 impl State for OpenKv {
     async fn get(&self, keys: &[i64]) -> Result<Vec<RecordBatch>> {
@@ -88,18 +108,12 @@ impl State for OpenKv {
     }
 
     async fn scan(&self) -> Result<Vec<RecordBatch>> {
-        let mut it = self.db.scan(..).await?;
-        let mut out = vec![];
-        let mut rows = vec![];
-        while let Some(kv) = it.next().await? {
-            let key = i64::from_be_bytes(kv.key[..8].try_into()?);
-            rows.push((key, kv.value));
-            if rows.len() == 8192 {
-                out.push(decode(std::mem::take(&mut rows))?);
-            }
-        }
-        out.push(decode(rows)?);
-        Ok(out)
+        self.scan_keys(..).await
+    }
+
+    async fn range(&self, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
+        // Big-endian i64 bytes sort like the numbers for keys >= 0.
+        self.scan_keys(lo.to_be_bytes().to_vec()..hi.to_be_bytes().to_vec()).await
     }
 
     fn put(&mut self, rows: RecordBatch) {

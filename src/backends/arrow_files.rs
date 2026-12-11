@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::s3::S3Config;
 use crate::storage::{
-    with_weight, without_weight, weights, CommitKey, ReadAt, Split, Staged, StorageError, Table, TableDef,
+    with_weight, without_weight, weights, CommitKey, Filter, ReadAt, Split, Staged, StorageError, Table, TableDef,
     TableStore, Version,
 };
 
@@ -229,11 +229,12 @@ impl Table for ArrowFiles {
         }
     }
 
-    async fn plan(&self, at: ReadAt, keys: Option<&[i64]>) -> Result<Vec<Split>> {
+    async fn plan(&self, at: ReadAt, filter: &Filter) -> Result<Vec<Split>> {
         let m = self.at(at).await?;
-        let groups: BTreeSet<u32> = match keys {
-            Some(k) => k.iter().map(|k| (*k as u64 % m.buckets as u64) as u32).collect(),
-            None => (0..m.buckets).collect(),
+        // Keys are spread over groups by hash, so only a key list prunes groups.
+        let groups: BTreeSet<u32> = match filter {
+            Filter::Keys(k) => k.iter().map(|k| (*k as u64 % m.buckets as u64) as u32).collect(),
+            _ => (0..m.buckets).collect(),
         };
         Ok(groups
             .into_iter()

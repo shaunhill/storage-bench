@@ -64,6 +64,27 @@ impl S3Config {
         Ok(Arc::new(b.build()?))
     }
 
+    /// What the bucket is, for reports: no endpoint URL or credentials.
+    pub async fn describe(&self) -> String {
+        if let Some(url) = &self.stats_url {
+            let cfg = async {
+                reqwest::get(format!("{url}/__config")).await.ok()?.json::<serde_json::Value>().await.ok()
+            }
+            .await;
+            return match cfg {
+                Some(c) => format!(
+                    "local S3 simulator (moto) on the same machine: {} ms per GET/HEAD, {} ms per PUT, {} ms other, {} MB/s per GET (0 = unlimited)",
+                    c["get_ms"], c["put_ms"], c["other_ms"], c["mbps"]
+                ),
+                None => "local S3 simulator".into(),
+            };
+        }
+        match &self.endpoint {
+            Some(_) => format!("S3-compatible endpoint (not AWS), region {}", self.region),
+            None => format!("AWS S3, region {}", self.region),
+        }
+    }
+
     pub async fn reset_stats(&self) {
         if let Some(u) = &self.stats_url {
             let _ = reqwest::Client::new().post(format!("{u}/__reset")).send().await;

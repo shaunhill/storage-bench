@@ -24,7 +24,7 @@ use paimon::table::{DataSplit, IncrementalScanMode};
 use paimon::{Catalog, CatalogFactory, CatalogOptions, Options};
 
 use crate::s3::S3Config;
-use crate::storage::{weights, CommitKey, ReadAt, Split, Staged, StorageError, Table, TableDef, TableStore, Version, WEIGHT};
+use crate::storage::{weights, CommitKey, Filter, ReadAt, Split, Staged, StorageError, Table, TableDef, TableStore, Version, WEIGHT};
 
 const KIND: &str = "__kind";
 
@@ -200,15 +200,21 @@ impl Table for OpenTable {
         }
     }
 
-    async fn plan(&self, at: ReadAt, keys: Option<&[i64]>) -> Result<Vec<Split>> {
+    async fn plan(&self, at: ReadAt, filter: &Filter) -> Result<Vec<Split>> {
         let table = match at {
             ReadAt::Latest => self.table.clone(),
             ReadAt::Version(v) => self.table.copy_with_options(HashMap::from([("scan.snapshot-id".into(), v.to_string())])),
         };
         let mut rb = table.new_read_builder();
-        if let Some(keys) = keys {
-            let pb = PredicateBuilder::new(table.schema().fields());
-            rb.with_filter(pb.is_in("key", keys.iter().map(|k| Datum::Long(*k)).collect())?);
+        let pb = PredicateBuilder::new(table.schema().fields());
+        match filter {
+            Filter::All => {}
+            Filter::Keys(keys) => {
+                rb.with_filter(pb.is_in("key", keys.iter().map(|k| Datum::Long(*k)).collect())?);
+            }
+            Filter::Range(lo, hi) => {
+                rb.with_filter(pb.between("key", Datum::Long(*lo), Datum::Long(hi - 1))?);
+            }
         }
         let plan = rb.new_scan().plan().await?;
         Ok(plan.splits().iter().map(|s| Split(Box::new(PaimonSplit::Merged(s.clone())))).collect())
