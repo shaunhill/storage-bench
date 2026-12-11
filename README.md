@@ -21,6 +21,15 @@ bytes per row, default 100), split into `--groups` key groups (default 16). Oper
 - `scan` reads every row.
 - `lookup:N` fetches N random existing keys (seeded, so every backend gets the same keys).
 
+`--warm N` repeats the operation N more times in the same process after the cold one, with
+other keys, so caches are filled; the report shows the warm median and GETs per warm op.
+
+`epochs` is the write workload: load, measure cold reads, run `--epochs` upsert epochs
+(`--updates` existing keys and `--inserts` new keys each, then a checkpoint), and measure the
+same cold reads again. It reports write latency, PUTs and GETs per epoch, object count
+before and after, and the read slowdown. Backends implement a third trait for it, `Writer`
+(`epoch` = upsert and make durable; `close`).
+
 Every run checks its answer: a lookup must find all N keys and a scan must return every row.
 
 ## Running locally against a simulated S3
@@ -65,6 +74,11 @@ Implement two traits in `src/backend.rs` and register the name in `src/backends/
 #[async_trait] pub trait Backend: Send + Sync {
     async fn load(&self, ds: &Dataset) -> Result<()>;          // write the dataset
     async fn open(&self) -> Result<Box<dyn Opened>>;          // cold open, timed as open_ms
+    async fn writer(&self) -> Result<Box<dyn Writer>>;        // for `epochs`
+}
+#[async_trait] pub trait Writer: Send {
+    async fn epoch(&mut self, epoch: u64, rows: RecordBatch) -> Result<()>; // upsert + checkpoint
+    async fn close(self: Box<Self>) -> Result<()>;
 }
 #[async_trait] pub trait Opened: Send + Sync {
     async fn lookup(&self, keys: &[i64]) -> Result<u64>;      // rows found
@@ -99,6 +113,31 @@ What the requests show:
 - **Whole-file GETs win while files are small.** With 80 MB/s per request and 500k rows
   (`results/run2-…`), arrow-files rises to 110–190 ms and would keep growing with data size;
   Paimon's byte count grows more slowly.
+
+Warm reads (`results/run3-*`, 200k rows, medians, cold / warm):
+
+| Op | arrow-files | paimon | slatedb |
+| --- | --- | --- | --- |
+| lookup:1 | 70 / 46 ms | 276 / 208 ms | 658 / 28 ms |
+| lookup:100 | 101 / 73 ms | 1,394 / 909 ms | 1,416 / 482 ms |
+| lookup:1000 | 96 / 71 ms | 1,384 / 912 ms | 5,154 / 3,011 ms |
+| scan | 108 / 79 ms | 1,053 / 566 ms | not run (184 s cold) |
+
+`paimon-rust` has no read cache, so warm lookups still make 8 to 37 GETs. SlateDB's block
+cache makes a repeated single-key lookup cheap, but random keys still cost about one GET each.
+
+Write workload (`results/run4-*`, 100k rows, 50 epochs of 1,800 updates and 200 inserts):
+
+| | arrow-files | paimon | slatedb |
+| --- | --- | --- | --- |
+| Write per epoch (median) | 65 ms | 5.5 s (0.8 s at epoch 1, 9.4 s at 50) | 39 ms |
+| PUTs / GETs per epoch | 2 / 0 | 54 / 295 | 1 / 0.4 |
+| Objects before → after | 17 → 67 | 41 → 1,523 | 13 → 91 |
+| lookup:100 before → after | 82 → 185 ms | 1.3 → 5.3 s | 1.0 → 0.9 s |
+| scan before → after | 87 → 184 ms | 1.0 → 4.1 s | 86 → 147 s |
+
+The Paimon writer here never compacts (`paimon-rust` 0.5 has a separate compaction API that
+this benchmark does not call yet), so files and write time grow every epoch.
 
 Caveats: moto adds its own overhead per request; latency and bandwidth are simulated; SlateDB
 and Paimon run with default settings; only one dataset shape is tested.

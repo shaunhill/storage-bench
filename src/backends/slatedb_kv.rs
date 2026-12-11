@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use futures::{stream, StreamExt, TryStreamExt};
 use slatedb::{object_store::ObjectStore, Db, WriteBatch};
 
-use crate::backend::{Backend, Opened};
+use crate::backend::{Backend, Opened, Writer};
 use crate::dataset::Dataset;
 use crate::s3::S3Config;
 
@@ -32,19 +32,7 @@ impl Backend for SlateKv {
         let db = Db::open(self.prefix.clone(), self.store.clone()).await?;
         for g in 0..ds.groups {
             for batch in ds.group_batches(g) {
-                let keys = batch.column(0).as_primitive::<Int64Type>();
-                let counts = batch.column(1).as_primitive::<Int64Type>();
-                let totals = batch.column(2).as_primitive::<Float64Type>();
-                let payloads = batch.column(3).as_string::<i32>();
-                let mut wb = WriteBatch::new();
-                for i in 0..batch.num_rows() {
-                    let mut v = Vec::with_capacity(16 + ds.payload);
-                    v.extend_from_slice(&counts.value(i).to_le_bytes());
-                    v.extend_from_slice(&totals.value(i).to_le_bytes());
-                    v.extend_from_slice(payloads.value(i).as_bytes());
-                    wb.put(keys.value(i).to_be_bytes(), v);
-                }
-                db.write(wb).await?;
+                db.write(write_batch(&batch)).await?;
             }
         }
         db.flush().await?;
@@ -55,6 +43,46 @@ impl Backend for SlateKv {
     async fn open(&self) -> Result<Box<dyn Opened>> {
         let db = Db::open(self.prefix.clone(), self.store.clone()).await?;
         Ok(Box::new(OpenKv { db: Arc::new(db) }))
+    }
+
+    async fn writer(&self) -> Result<Box<dyn Writer>> {
+        let db = Db::open(self.prefix.clone(), self.store.clone()).await?;
+        Ok(Box::new(KvWriter { db }))
+    }
+}
+
+fn write_batch(batch: &arrow_array::RecordBatch) -> WriteBatch {
+    let keys = batch.column(0).as_primitive::<Int64Type>();
+    let counts = batch.column(1).as_primitive::<Int64Type>();
+    let totals = batch.column(2).as_primitive::<Float64Type>();
+    let payloads = batch.column(3).as_string::<i32>();
+    let mut wb = WriteBatch::new();
+    for i in 0..batch.num_rows() {
+        let mut v = Vec::with_capacity(16 + payloads.value(i).len());
+        v.extend_from_slice(&counts.value(i).to_le_bytes());
+        v.extend_from_slice(&totals.value(i).to_le_bytes());
+        v.extend_from_slice(payloads.value(i).as_bytes());
+        wb.put(keys.value(i).to_be_bytes(), v);
+    }
+    wb
+}
+
+/// Keeps the database open across epochs; an epoch ends with a WAL flush, which
+/// makes it durable in the bucket.
+struct KvWriter {
+    db: Db,
+}
+
+#[async_trait]
+impl Writer for KvWriter {
+    async fn epoch(&mut self, _epoch: u64, rows: arrow_array::RecordBatch) -> Result<()> {
+        self.db.write(write_batch(&rows)).await?;
+        self.db.flush().await?;
+        Ok(())
+    }
+    async fn close(self: Box<Self>) -> Result<()> {
+        self.db.close().await?;
+        Ok(())
     }
 }
 

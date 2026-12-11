@@ -41,16 +41,34 @@ impl Dataset {
     }
 
     pub fn batch(&self, keys: &[i64]) -> RecordBatch {
+        self.batch_with_count(keys, |k| k % 1000)
+    }
+
+    /// The rows written by epoch `epoch` of an upsert run: `count` is the epoch.
+    pub fn epoch_batch(&self, keys: &[i64], epoch: u64) -> RecordBatch {
+        self.batch_with_count(keys, |_| epoch as i64)
+    }
+
+    fn batch_with_count(&self, keys: &[i64], count: impl Fn(i64) -> i64) -> RecordBatch {
         RecordBatch::try_new(
             Self::schema(),
             vec![
                 Arc::new(Int64Array::from(keys.to_vec())),
-                Arc::new(Int64Array::from(keys.iter().map(|k| k % 1000).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(keys.iter().map(|k| count(*k)).collect::<Vec<_>>())),
                 Arc::new(Float64Array::from(keys.iter().map(|k| *k as f64 * 0.5).collect::<Vec<_>>())),
                 Arc::new(StringArray::from(keys.iter().map(|k| self.payload_for(*k)).collect::<Vec<_>>())),
             ],
         )
         .expect("valid batch")
+    }
+
+    /// The keys of epoch `epoch` (from 1) of an upsert run: `updates` distinct existing
+    /// keys, then `inserts` new keys after every key written before.
+    pub fn epoch_keys(&self, epoch: u64, updates: usize, inserts: usize) -> Vec<i64> {
+        let mut keys = self.random_keys(updates, 1_000_000 + epoch);
+        let first = self.rows as i64 + (epoch as i64 - 1) * inserts as i64;
+        keys.extend(first..first + inserts as i64);
+        keys
     }
 
     /// n distinct random keys, the same for a given seed.

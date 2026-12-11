@@ -12,7 +12,7 @@ use paimon::catalog::Identifier;
 use paimon::spec::{BigIntType, DataType, Datum, DoubleType, PredicateBuilder, Schema, VarCharType};
 use paimon::{Catalog, CatalogFactory, CatalogOptions, Options};
 
-use crate::backend::{Backend, Opened};
+use crate::backend::{Backend, Opened, Writer};
 use crate::dataset::Dataset;
 use crate::s3::S3Config;
 
@@ -91,6 +91,33 @@ impl Backend for PaimonTable {
         let catalog = self.catalog().await?;
         let table = catalog.get_table(&ident()).await?;
         Ok(Box::new(OpenTable { table }))
+    }
+
+    async fn writer(&self) -> Result<Box<dyn Writer>> {
+        let catalog = self.catalog().await?;
+        let table = catalog.get_table(&ident()).await?;
+        Ok(Box::new(TableWriter { table }))
+    }
+}
+
+/// One Paimon commit (snapshot) per epoch. The default merge engine keeps the
+/// newest row of each primary key.
+struct TableWriter {
+    table: paimon::table::Table,
+}
+
+#[async_trait]
+impl Writer for TableWriter {
+    async fn epoch(&mut self, _epoch: u64, rows: arrow_array::RecordBatch) -> Result<()> {
+        let builder = self.table.new_write_builder();
+        let mut writer = builder.new_write()?;
+        writer.write_arrow_batch(&rows).await?;
+        let msgs = writer.prepare_commit().await?;
+        builder.new_commit().commit(msgs).await?;
+        Ok(())
+    }
+    async fn close(self: Box<Self>) -> Result<()> {
+        Ok(())
     }
 }
 
