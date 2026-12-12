@@ -5,7 +5,7 @@ use anyhow::Result;
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use async_trait::async_trait;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use paimon::catalog::Identifier;
 use paimon::spec::{BigIntType, CommitKind, DataType, Datum, DoubleType, PredicateBuilder, Schema, VarCharType};
 use paimon::table::{DataSplit, IncrementalScanMode};
@@ -188,10 +188,12 @@ impl OpenTable {
             return Ok(());
         }
         let executor = builder.new_executor()?;
-        let mut results = Vec::with_capacity(plan.tasks().len());
-        for task in plan.tasks() {
-            results.push(executor.execute(task).await?);
-        }
+        let parallelism = self.table.schema().core_options().write_compaction_parallelism()?;
+        let runs: Vec<_> = plan.tasks().iter().map(|task| executor.execute(task)).collect();
+        let results = futures::stream::iter(runs)
+            .buffer_unordered(parallelism)
+            .try_collect()
+            .await?;
         builder.new_commit()?.commit_compact(results).await?;
         Ok(())
     }
