@@ -191,10 +191,10 @@ async fn verify(src: &dyn Table, st: &dyn State, ds: &Dataset, head: Version) ->
 pub async fn run_one(s3: &S3Config, name: &str, prefix: &str, ds: &Dataset, epochs: u64, updates: usize, inserts: usize, deletes: usize) -> Result<JobReport> {
     let (src_name, note) = match backends::table(name, s3, &format!("{prefix}/{name}/source"))? {
         Some(_) => (name.to_string(), String::new()),
-        None => (
-            "arrow-files".to_string(),
-            format!("{name} has no change feed (it keeps current values only, no versions to read changes from), so the source is arrow-files and {name} holds the job's state"),
-        ),
+        None => {
+            let (src, why) = backends::source_for(name);
+            (src.to_string(), format!("{name} {why}, so the source is {src} and {name} holds the job's state"))
+        }
     };
     let src_store = backends::table(&src_name, s3, &format!("{prefix}/{name}/source"))?.unwrap();
     src_store.create(&ds.table_def()).await?;

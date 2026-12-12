@@ -18,16 +18,17 @@ const KIND: &str = "__kind";
 
 pub struct PaimonTable {
     options: Vec<(String, String)>,
+    table_options: Vec<(String, String)>,
 }
 
 impl PaimonTable {
     /// `cache` is paimon-rust's `local-cache.whitelist`: `meta`, `data`, `global-index` or `*`.
-    pub fn with_cache(s3: &S3Config, prefix: &str, cache: &str) -> Self {
-        let mut t = Self::new(s3, prefix);
+    pub fn with_cache(mut self, cache: &str) -> Self {
+        let t = &mut self;
         t.options.push(("local-cache.enabled".into(), "true".into()));
         t.options.push(("local-cache.whitelist".into(), cache.into()));
         t.options.push(("local-cache.max-size".into(), "1 gb".into()));
-        t
+        self
     }
 
     pub fn new(s3: &S3Config, prefix: &str) -> Self {
@@ -48,7 +49,13 @@ impl PaimonTable {
         if let Some(k) = &s3.session_token {
             o.push(("s3.session-token".into(), k.clone()));
         }
-        Self { options: o }
+        Self { options: o, table_options: vec![] }
+    }
+
+    pub fn with_format(mut self, format: &str, compression: &str) -> Self {
+        self.table_options.push(("file.format".into(), format.into()));
+        self.table_options.push(("file.compression".into(), compression.into()));
+        self
     }
 
     async fn catalog(&self) -> Result<Arc<dyn Catalog>> {
@@ -74,7 +81,7 @@ impl TableStore for PaimonTable {
         let catalog = self.catalog().await?;
         catalog.create_database("bench", true, HashMap::new()).await?;
         let _ = catalog.drop_table(&ident(), true).await;
-        let schema = Schema::builder()
+        let mut schema = Schema::builder()
             .column("key", DataType::BigInt(BigIntType::with_nullable(false)))
             .column("count", DataType::BigInt(BigIntType::new()))
             .column("total", DataType::Double(DoubleType::new()))
@@ -82,8 +89,11 @@ impl TableStore for PaimonTable {
             .column(KIND, DataType::VarChar(VarCharType::string_type()))
             .primary_key(["key"])
             .option("bucket", def.key_groups.to_string())
-            .option("rowkind.field", KIND)
-            .build()?;
+            .option("rowkind.field", KIND);
+        for (k, v) in &self.table_options {
+            schema = schema.option(k, v);
+        }
+        let schema = schema.build()?;
         catalog.create_table(&ident(), schema, false).await?;
         Ok(())
     }

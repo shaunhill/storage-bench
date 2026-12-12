@@ -5,15 +5,20 @@ writes with checkpoints, and a streaming job with a cursor. Each read measuremen
 fresh process, opens a store that lives only in S3, does one operation and reports wall time
 plus the S3 requests it made. Every report starts with the machine and storage it ran on.
 
-It ships with four backends over the same dataset, all behind the storage traits described
+It ships with these backends over the same dataset, all behind the storage traits described
 below:
 
-| Backend | Layout |
-| --- | --- |
-| `arrow-files` | One Arrow IPC file per key group plus a JSON index. The baseline: no format, whole-file GETs. |
-| `paimon` | An Apache Paimon primary-key table (filesystem catalog) via [`paimon-rust`](https://crates.io/crates/paimon) 0.5. |
-| `paimon-cached` | The same, with `paimon-rust`'s own local block cache on for every file type (in memory, 1 GB). |
-| `slatedb` | A [SlateDB](https://slatedb.io) key-value store (LSM on object storage) 0.18. |
+| Backend | File format | Compression | Layout and settings |
+| --- | --- | --- | --- |
+| `arrow-files` | Arrow IPC file format (`.arrow`) | none | One file per key group per commit (16 groups); a JSON manifest per version written with S3 put-if-absent; no compaction. |
+| `parquet-segments` | Parquet (`.parquet`), parquet-rs 59 default writer | none (writer default) | An append-only log: one Parquet segment per commit, one JSON manifest entry per commit named by its base offset and created with put-if-absent. A commit lists the manifest and reads every entry to find a retried commit key; a read lists and reads every entry, then GETs every segment (16 at a time) and keeps the newest row per key. |
+| `arrow-state` | Arrow IPC stream format (`.arrow`) | none | Keyed state only: a base file plus change files, each holding one part per key group (16), with a JSON checkpoint record listing files and part offsets. A lookup makes one ranged GET per file covering the wanted key groups, 16 at a time. A new base is written when changes pass 50% of the base's bytes or 16 change files. Decoded parts stay in memory between reads. |
+| `paimon-parquet` | Parquet (`file.format=parquet`) | zstd level 1 (`file.compression` default) | paimon-rust 0.5 primary-key table, `bucket=16`, default merge engine (deduplicate), `rowkind.field` for deletes, filesystem catalog on S3, no compaction calls. |
+| `paimon-orc` | ORC (`file.format=orc`) | none (the Rust ORC writer only writes uncompressed) | Same as `paimon-parquet`. |
+| `paimon-avro` | Avro (`file.format=avro`) | zstd level 1 | Same as `paimon-parquet`. |
+| `paimon-vortex` | Vortex 0.90 (`file.format=vortex`, paimon-rust `vortex` feature) | Vortex's own encodings (`file.compression` is ignored) | Same as `paimon-parquet`. |
+| `paimon-<format>-cached` | as above | as above | Plus `local-cache.enabled=true`, `local-cache.whitelist=*`, `local-cache.max-size=1 gb`. |
+| `slatedb` | SlateDB SSTs | SlateDB default | [SlateDB](https://slatedb.io) 0.18 `Db::open` with default settings (block size, block cache, compaction, WAL). Keyed state only. |
 
 ## Dataset and operations
 
@@ -123,7 +128,9 @@ implements `State` directly.
 | Backend | `Table` | `State` |
 | --- | --- | --- |
 | `arrow-files` | Arrow IPC files per key group, versioned manifest written with S3 put-if-absent | via `TableState` |
-| `paimon` | Paimon primary-key table; weights become row kinds (`rowkind.field`) | via `TableState` |
+| `parquet-segments` | Append-only log of Parquet segments, one put-if-absent manifest entry per commit | via `TableState` |
+| `arrow-state` | none | native: Arrow IPC base + change files with key-group parts |
+| `paimon-*` | Paimon primary-key table; weights become row kinds (`rowkind.field`) | via `TableState` |
 | `slatedb` | none | native, one database |
 
 `check` runs the contract as use cases against every backend and times them: commit and
@@ -139,136 +146,101 @@ dependencies go behind a cargo feature, like `paimon` and `slatedb`.
 
 ## Results so far
 
-Current results are in [`results/traits/`](results/traits/); each file starts with the machine
-and storage it ran on, and each `.jsonl` has a `.host.json` beside it. Files directly in
-`results/` predate the traits and are kept for history.
+Current results are in [`results/formats/`](results/formats/); each file starts with the
+machine and storage it ran on, and each `.jsonl` has a `.host.json` beside it. Older folders
+hold earlier runs.
 
-All runs so far are on a 4-CPU cloud container (Intel Xeon @ 2.10 GHz, 16.9 GB RAM,
-Ubuntu 24.04) against the S3 simulator on the same machine at 20 ms per GET, 30 ms per PUT
-and 80 MB/s per GET. Read the numbers as relative. They are not real S3 latencies, the host is
-shared, and backends ran one after another, not interleaved.
+All of these ran on a 4-CPU cloud container (Intel Xeon @ 2.10 GHz, 16.9 GB RAM, Ubuntu 24.04)
+against the S3 simulator on the same machine at 20 ms per GET, 30 ms per PUT and 80 MB/s per
+GET. Read the numbers as relative. They are not real S3 latencies, the host is shared, and
+backends ran one after another, not interleaved.
 
 ### Comparison
 
-Cold rows start a fresh process; "open + read" includes opening the table or database, "read only" does not. Medians of 5 runs; epoch writes are medians of 50 epochs; job rows are medians of 21 steps in one run. Sources: `results/traits/`.
+Cold rows start a fresh process. "Open + read" includes opening the table or database;
+"read only" does not. Medians of 5 runs; epoch writes are medians of 50 epochs; job rows are
+medians of 21 steps in one run. Reads use 200,000 rows in 16 key groups. "New key" warm reads use other keys in the same process; "same key again" repeats the cold read's keys. "No S3 latency" rows ran against the simulator with 0 ms per request and no bandwidth limit, so they show format and decode cost on their own; moto still costs a few ms per request. Formats and settings
+for each column are in the table at the top of this file.
 
-| Measurement (ms unless noted; simulated S3, 20 ms per request, 4-CPU cloud container) | Arrow files | Paimon | Paimon + cache | SlateDB |
-| --- | --- | --- | --- | --- |
-| Cold open only | 29 | 127 | 152 | 668 |
-| Cold 1-key lookup, read only | 106 | 210 | 261 | 109 |
-| Cold 1-key lookup, open + read | 136 | 336 | 414 | 777 |
-| Warm 1-key lookup, read only (already open) | 106 | 205 | 105 | 31 |
-| Cold 100-key lookup, read only | 170 | 289 | 327 | 837 |
-| Cold 100-key lookup, open + read | 200 | 419 | 481 | 1,547 |
-| Warm 100-key lookup, read only (already open) | 169 | 239 | 127 | 690 |
-| Cold range read of 1,000 keys, read only | 165 | 289 | 317 | 1,139 |
-| Cold range read of 1,000 keys, open + read | 194 | 413 | 466 | 1,923 |
-| Cold full scan of 200,000 rows, read only | 149 | 286 | 304 | not run: about 184,000 open + read in an earlier run |
-| Cold full scan of 200,000 rows, open + read | 177 | 408 | 453 | not run |
-| S3 GETs, cold 100-key lookup, open + read (count) | 17 | 39 | 23 | 150 |
-| Write + checkpoint per epoch | 667 | 2,122 | 1,204 | 42 |
-| S3 PUTs per epoch (count) | 17 | 37 | 37 | 1 |
-| 100k rows, cold 100-key lookup before epochs, read only | 131 | 271 | 294 | 468 |
-| 100k rows, cold 100-key lookup before epochs, open + read | 157 | 397 | 444 | 1,110 |
-| 100k rows, cold 100-key lookup after 50 epochs, read only | 2,705 | 5,629 | 3,365 | 406 |
-| 100k rows, cold 100-key lookup after 50 epochs, open + read | 2,738 | 5,754 | 3,517 | 1,071 |
-| Read one version's changes (streaming job step) | 99 | 330 | 209 | n/a: keeps current values only, no versions |
-| Job checkpoint (state + cursor) | 681 | 1,655 | 1,150 | 39 |
-| Two writers race, one wins | pass | fail: both commit (atomic check is private in paimon-rust 0.5) | fail: same | n/a: single writer by design |
+| Measurement (ms unless noted) | Arrow files | Parquet segments (current tables) | Arrow state (current state) | Paimon Parquet | Paimon Parquet + cache | Paimon ORC | Paimon ORC + cache | Paimon Avro | Paimon Avro + cache | Paimon Vortex | Paimon Vortex + cache | SlateDB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Cold open only | 25 | 49 | 49 | 120 | 142 | 118 | 142 | 121 | 141 | 116 | 138 | 606 |
+| Cold 1-key lookup, read only | 100 | 472 | 61 | 200 | 244 | 385 | 286 | 205 | 268 | 171 | 239 | 100 |
+| Cold 1-key lookup, open + read | 124 | 520 | 109 | 321 | 386 | 505 | 428 | 326 | 409 | 286 | 376 | 699 |
+| Warm 1-key lookup, new key, read only | 99 | 448 | 57 | 200 | 100 | 382 | 144 | 198 | 122 | 167 | 100 | 28 |
+| Warm 1-key lookup, same key again, read only | 97 | 445 | 1 | 173 | 73 | 381 | 74 | 199 | 94 | 168 | 71 | 0 |
+| Cold 100-key lookup, read only | 145 | 466 | 446 | 254 | 295 | 542 | 348 | 507 | 507 | 203 | 271 | 729 |
+| Cold 100-key lookup, open + read | 169 | 514 | 497 | 374 | 437 | 659 | 490 | 627 | 648 | 318 | 410 | 1,374 |
+| Warm 100-key lookup, new keys, read only | 144 | 447 | 32 | 218 | 110 | 540 | 98 | 458 | 340 | 201 | 101 | 544 |
+| Warm 100-key lookup, same keys again, read only | 143 | 449 | 30 | 222 | 110 | 530 | 97 | 468 | 322 | 200 | 100 | 0.7 |
+| Cold range read of 1,000 keys, read only | 142 | 460 | 445 | 252 | 293 | 519 | 342 | 491 | 495 | 207 | 272 | 1,052 |
+| Cold range read of 1,000 keys, open + read | 167 | 508 | 493 | 373 | 434 | 636 | 484 | 614 | 635 | 322 | 409 | 1,726 |
+| Cold full scan of 200,000 rows, read only | 140 | 456 | 444 | 257 | 298 | 560 | 346 | 514 | 550 | 210 | 289 | not run (about 184,000 open + read earlier) |
+| Cold full scan of 200,000 rows, open + read | 164 | 505 | 492 | 376 | 443 | 677 | 490 | 635 | 692 | 329 | 432 | not run |
+| S3 GETs, cold 100-key lookup, open + read (count) | 17 | 3 | 2 | 39 | 23 | 151 | 39 | 23 | 23 | 23 | 23 | 152 |
+| No S3 latency: cold 1-key lookup, read only | 11 | 84 | 14 | 23 | not run | 40 | not run | 38 | not run | 18 | not run | 44 |
+| No S3 latency: cold 100-key lookup, read only | 54 | 78 | 74 | 88 | not run | 311 | not run | 268 | not run | 62 | not run | 591 |
+| No S3 latency: cold full scan, read only | 56 | 74 | 64 | 79 | not run | 297 | not run | 255 | not run | 55 | not run | 27,160 (1 run) |
+| Write + checkpoint per epoch | 638 | 747 | 69 | 1,963 | 1,128 | 1,938 | 1,078 | 1,867 | 1,065 | 1,898 | 1,128 | 36 |
+| S3 PUTs per epoch (count) | 17 | 2 | 2 | 37 | 37 | 37 | 37 | 37 | 37 | 37 | 37 | 1 |
+| S3 GETs per epoch (count) | 2 | 26 | 0.7 | 66 | 9 | 66 | 9 | 66 | 9 | 66 | 9 | 0.4 |
+| 100k rows, cold 100-key lookup before epochs, read only | 124 | 268 | 235 | 238 | 256 | 446 | 268 | 320 | 385 | 186 | 249 | 331 |
+| 100k rows, cold 100-key lookup before epochs, open + read | 148 | 316 | 284 | 357 | 396 | 562 | 406 | 437 | 525 | 298 | 384 | 907 |
+| 100k rows, cold 100-key lookup after 50 epochs, read only | 2,116 | 1,579 | 297 | 3,924 | 2,602 | 18,608 | 2,651 | 2,576 | 2,491 | 1,833 | 2,358 | 290 |
+| 100k rows, cold 100-key lookup after 50 epochs, open + read | 2,147 | 1,633 | 350 | 4,043 | 2,741 | 18,723 | 2,789 | 2,693 | 2,628 | 1,947 | 2,496 | 866 |
+| Read one version's changes (streaming job step) | 80 | 542 | 547 (its Parquet segments source) | 287 | 180 | 561 | 188 | 254 | 182 | 257 | 188 | n/a: current values only, no versions |
+| Job checkpoint (state + cursor) | 644 | 373 | 68 | 1,554 | 1,060 | 1,568 | 1,085 | 1,570 | 1,069 | 1,676 | 1,163 | 38 |
+| Two writers race, one wins | pass | pass | n/a: state only | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | n/a: single writer |
 
 ### What each backend can do
 
 Each row is a use case the harness exercises end to end (`check` and `jobs`). "Not
-possible" says why.
+possible" says why. The Paimon row holds for all four file formats, cached or not.
 
-| Use case | arrow-files | paimon / paimon-cached | slatedb |
-| --- | --- | --- | --- |
-| Point lookups | yes | yes | yes |
-| Key range read | yes; reads every key group | yes; reads every bucket | yes; native ordered scan |
-| Full scan | yes | yes | yes, but slow on defaults (see below) |
-| Atomic commit, retry with the same key | yes | yes | not applicable: no `Table` |
-| Commit at a stale head is refused | yes | yes, but the check is not atomic | not applicable |
-| Two writers race, exactly one wins | yes (S3 put-if-absent) | **fails**: both commits land. `paimon-rust` 0.5 keeps its atomic "commit if latest" call private | single writer by design; a newer writer fences the old one (not exercised here) |
-| `AS OF` an older version | yes | yes (`scan.snapshot-id`) | not wired up: SlateDB has checkpoints and a reader, but this backend refuses `open(Some(..))` |
-| Delete by weight -1 | yes | yes (row kind -D) | yes |
-| Change feed between versions (streaming source) | yes | yes (incremental delta scan) | **not possible**: SlateDB keeps current values only, so there are no versions to read changes from |
-| Job state with checkpoints, cursor resume after a crash | yes | yes | yes |
-
-### Streaming job with a cursor (`jobs`)
-
-20,000 source rows, then 20 versions of 900 updates, 100 inserts and 50 deletes. The job
-reads one version's changes per step, applies them to keyed state, checkpoints state and
-cursor together, crashes after half the steps and resumes from its cursor. Every backend
-produced the right final state. SlateDB has no change feed, so its job reads changes from
-`arrow-files` and keeps only its state in SlateDB. One run per backend, so these are single
-measurements of 21 steps each, not repeated runs.
-
-| Backend | Step ms (median) | Step p95 | Read changes ms | State lookup ms | Checkpoint ms | Reopen ms |
-| --- | --- | --- | --- | --- | --- | --- |
-| arrow-files | 1,422 | 2,133 | 99 | 656 | 681 | 31 |
-| paimon | 2,943 | 3,669 | 330 | 923 | 1,655 | 125 |
-| paimon-cached | 1,666 | 1,850 | 209 | 317 | 1,150 | 154 |
-| slatedb | 141 | 148 | 94 | 7.7 | 39 | 895 |
-
-SlateDB is the fast state store once open: a checkpoint is one PUT. Using a table format as
-state costs a commit per checkpoint and a planned read per lookup.
-
-### Reads (`all`, 200,000 rows, 16 key groups)
-
-5 cold runs per cell, each in a fresh process, then 5 warm repeats in the same process.
-Totals are open + operation. The slowest cold run stayed within 10% of the median in every
-cell except SlateDB lookups (up to 12%).
-
-| Op | arrow-files | paimon | paimon-cached | slatedb |
-| --- | --- | --- | --- | --- |
-| lookup:1, cold / warm ms | 136 / 106 | 336 / 205 | 414 / 105 | 777 / 31 |
-| lookup:100 | 200 / 169 | 419 / 239 | 481 / 127 | 1,547 / 690 |
-| lookup:1000 | 196 / 165 | 416 / 242 | 478 / 132 | 6,804 / 3,758 |
-| range:1000 | 194 / 159 | 413 / 236 | 466 / 122 | 1,923 / 1,106 |
-| scan | 177 / 149 | 408 / 226 | 453 / 111 | not run (minutes on defaults) |
-| Cold GETs for lookup:100 | 17 | 39 | 23 | 150 |
-
-What the requests show:
-
-- **Paimon reads splits in parallel now.** `TableState` reads 32 splits at a time; before
-  the traits, `paimon-rust` read one file after another and lookup:100 took 1.3 s.
-- **The Paimon cache works on warm reads.** paimon-cached drops to about 1 GET per warm
-  operation and is the fastest warm reader for 100 keys or more. Cold, it costs about 25 ms
-  more to open.
-- **Neither table format prunes multi-key lookups.** 100 keys touch every key group or bucket,
-  so lookup:100, lookup:1000, range:1000 and scan cost the same. Only lookup:1 prunes.
-- **SlateDB is one GET per key that misses its cache.** Its open is 670–780 ms (the backend
-  opens a writer and replays the WAL), and lookup:1000 makes about 1,000 GETs in sequence.
-  Its warm single-key lookup is the fastest of all at 31 ms.
-
-### Writes over 50 epochs (`epochs`, 100,000 rows)
-
-Each epoch upserts 1,800 existing keys, inserts 200 new ones and checkpoints. Write times
-are over the 50 epochs of one run; the lookups are 5 cold runs before and after.
-
-| Backend | Write ms (median) | p95 | PUTs / GETs per epoch | Objects before → after | lookup:100 cold ms before → after |
+| Use case | arrow-files | parquet-segments | arrow-state | paimon-* | slatedb |
 | --- | --- | --- | --- | --- | --- |
-| arrow-files | 667 | 678 | 17 / 2 | 18 → 868 | 157 → 2,738 |
-| paimon | 2,122 | 2,753 | 37 / 66 | 41 → 1,041 | 397 → 5,754 |
-| paimon-cached | 1,204 | 1,253 | 37 / 9 | 41 → 1,041 | 444 → 3,517 |
-| slatedb | 42 | 45 | 1 / 0.4 | 17 → 100 | 1,110 → 1,071 |
+| Point lookups | yes | yes; reads every segment | yes; one ranged GET per file | yes | yes |
+| Key range read | yes; reads every key group | yes; reads every segment | yes; reads every key group | yes; reads every bucket | yes; native ordered scan |
+| Atomic commit, retry with the same key | yes | yes | not applicable: no `Table` | yes | not applicable: no `Table` |
+| Commit at a stale head is refused | yes | yes | not applicable | yes, but the check is not atomic | not applicable |
+| Two writers race, exactly one wins | yes (put-if-absent) | yes (put-if-absent on the entry's base offset) | not applicable: one writer per state | **fails**: both commits land. `paimon-rust` 0.5 keeps its atomic "commit if latest" call private | single writer by design (not exercised) |
+| `AS OF` an older version | yes | yes | yes: open at a checkpoint | yes (`scan.snapshot-id`) | not wired up: this backend refuses `open(Some(..))` |
+| Delete by weight -1 | yes | yes | yes | yes (row kind -D) | yes |
+| Change feed between versions | yes | yes: the segments after a version | **not possible**: state holds current values; its job reads changes from Parquet segments | yes (incremental delta scan) | **not possible**: current values only, no versions |
+| Job state with checkpoints, cursor resume after a crash | yes | yes | yes | yes | yes |
 
-- **The table formats never compact here, so reads decay.** `arrow-files` writes one file per key group per
-  epoch, and Paimon adds 20 files per epoch; after 50 epochs a 100-key lookup reads hundreds
-  of small files. `paimon-rust` 0.5 has a separate compaction API that this benchmark does not
-  call yet.
-- **Paimon's write time grows without the cache** from 1.3 s at epoch 1 to 2.8 s at epoch 50
-  (66 GETs per commit; growing metadata reads are the likely cause, not yet confirmed). With the
-  cache it stays flat at about 1.2 s.
-- **SlateDB stays flat**: one PUT per checkpoint, and a 100-key lookup costs the same
-  after 50 epochs.
+### What the numbers show
+
+- **The current state format wins where it reads little or nothing.** `arrow-state` checkpoints
+  in 69 ms with 2 PUTs because it writes one change file and one small record and reads nothing
+  first; the real design also fences that commit with one conditional write in its control plane,
+  which this backend leaves out. A cold 1-key lookup is one ranged GET of one key group's part.
+  A cold 100-key lookup reads the whole 27 MB base (446 ms), slower than `arrow-files` and Paimon.
+  Repeated keys answer in about 1 ms from its in-memory decoded parts, like a worker's state cache.
+- **The current table format reads every segment for every lookup.** `parquet-segments` has no
+  key pruning, and each commit lists the manifest and reads every entry to check its commit key,
+  so commit GETs grow with history (26 per epoch in this run).
+- **Vortex is the fastest Paimon format, but requests hide it.** With no S3 latency, Vortex decodes
+  a 100-key lookup in 62 ms against 88 for Parquet, 268 for Avro and 311 for ORC. At 20 ms per
+  request the gap shrinks, and with the cache Parquet and Vortex make the same 23 GETs and land
+  within 10%. ORC's Rust reader makes 151 GETs for a 100-key lookup against 23 to 39 for the
+  others, and with no cache an ORC lookup after 50 epochs takes 18.7 s. Avro writes the smallest
+  files (4.2 MB against 6.0 for Parquet, 15.6 for Vortex, 23.5 for ORC after 50 epochs).
+- **The cache matters more than the format.** With the cache, Parquet, ORC and Vortex answer warm
+  100-key lookups in about 100 ms with 1 GET (Avro in about 330 ms, decoding dominates); the cache
+  costs about 20 ms more to open and up to 70 ms more on the first cold read, except for ORC, where
+  it cuts a 100-key lookup from 151 GETs to 39, and every
+  format writes an epoch in about 1.1 s instead of about 1.9 s.
+- **The table formats don't compact here, so reads decay.** After 50 epochs a 100-key lookup is
+  5 to 33 times slower on `arrow-files`, `parquet-segments` and every Paimon variant. SlateDB and
+  `arrow-state` stay within 1.2×.
 
 ### Caveats
 
 - Simulator only: moto adds its own overhead per request; latency and bandwidth are simulated.
 - Paimon is untuned: no compaction during writes, 16 fixed buckets, default file sizes.
-- SlateDB runs on defaults: block size, cache and prefetch are untuned, and the backend opens a
-  writer even for reads.
+- SlateDB runs on defaults, and the backend opens a writer even for reads.
+- `parquet-segments` and `arrow-state` follow one existing design's storage code: the layout,
+  the commit and compaction rules and the request pattern. They leave out column statistics,
+  segment merging (`OPTIMIZE`) and reuse of exchange files as state changes.
 - One dataset shape (i64 key, 100-byte payload).
-- Next: a real S3 run on a stated machine, Paimon compaction every K epochs, SlateDB's
-  read-only `DbReader`, and key pruning for multi-key lookups.
