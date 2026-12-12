@@ -9,6 +9,8 @@ description = "Cold-read benchmark for storage engines on S3-compatible object s
 anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 rand = "0.8"

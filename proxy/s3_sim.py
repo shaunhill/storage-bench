@@ -1,19 +1,9 @@
-"""Local S3 stand-in for storage-bench.
-
-Runs moto's S3 server behind a small WSGI middleware that:
-  * counts every request by operation (GET, PUT, HEAD, LIST, DELETE, POST),
-    and the bytes returned by GET;
-  * adds a fixed delay per request, to mimic S3 round trips.
-
-Endpoints added on top of S3:
+"""Endpoints added on top of moto's S3 server:
   GET  /__stats   -> JSON counters
   POST /__reset   -> zero the counters
   POST /__config?get_ms=..&put_ms=..&other_ms=..&mbps=..  -> change delays at runtime
 
-  mbps: per-request GET bandwidth in MB/s (0 = unlimited); the body is held back
-  for size / bandwidth seconds after it is produced.
-
-Usage: python s3_sim.py --port 9000 --get-ms 20 --put-ms 30 --other-ms 20 --mbps 80
+mbps: per-request GET bandwidth in MB/s (0 = unlimited).
 """
 import argparse
 import json
@@ -84,7 +74,6 @@ class Middleware:
             out.append(chunk)
         if hasattr(result, "close"):
             result.close()
-        # Transfer time at a per-request bandwidth, to mimic one S3 connection.
         if DELAY["mbps"] and op == "GET":
             time.sleep(size[0] / (DELAY["mbps"] * 1e6))
         with LOCK:

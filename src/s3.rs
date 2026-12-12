@@ -1,12 +1,3 @@
-//! Where the bucket is, and the request counters of the local S3 simulator.
-//!
-//! Environment:
-//!   BENCH_BUCKET              bucket name (required)
-//!   AWS_REGION                region (default us-east-1)
-//!   AWS_ENDPOINT_URL          S3-compatible endpoint; unset means real AWS S3
-//!   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
-//!   BENCH_STATS_URL           the simulator's base URL for /__stats; unset means none
-
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -55,13 +46,32 @@ impl S3Config {
         })
     }
 
-    /// An object_store client for this bucket, for backends that use object_store.
     pub fn object_store(&self) -> Result<Arc<dyn object_store::ObjectStore>> {
         let mut b = AmazonS3Builder::from_env().with_bucket_name(&self.bucket).with_region(&self.region);
         if let Some(e) = &self.endpoint {
             b = b.with_endpoint(e).with_allow_http(true).with_virtual_hosted_style_request(false);
         }
         Ok(Arc::new(b.build()?))
+    }
+
+    pub async fn describe(&self) -> String {
+        if let Some(url) = &self.stats_url {
+            let cfg = async {
+                reqwest::get(format!("{url}/__config")).await.ok()?.json::<serde_json::Value>().await.ok()
+            }
+            .await;
+            return match cfg {
+                Some(c) => format!(
+                    "local S3 simulator (moto) on the same machine: {} ms per GET/HEAD, {} ms per PUT, {} ms other, {} MB/s per GET (0 = unlimited)",
+                    c["get_ms"], c["put_ms"], c["other_ms"], c["mbps"]
+                ),
+                None => "local S3 simulator".into(),
+            };
+        }
+        match &self.endpoint {
+            Some(_) => format!("S3-compatible endpoint (not AWS), region {}", self.region),
+            None => format!("AWS S3, region {}", self.region),
+        }
     }
 
     pub async fn reset_stats(&self) {
