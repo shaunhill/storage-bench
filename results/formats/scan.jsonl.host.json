@@ -1,0 +1,11 @@
+{
+  "kind": "container (shared host; other tenants may add noise)",
+  "os": "Ubuntu 24.04.5 LTS",
+  "kernel": "6.18.44-fc-v1523",
+  "arch": "x86_64",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+  "cpus": 4,
+  "memory_gb": 16.868691968,
+  "disk": "271 GB",
+  "storage": "local S3 simulator (moto) on the same machine: 20.0 ms per GET/HEAD, 30.0 ms per PUT, 20.0 ms other, 80.0 MB/s per GET (0 = unlimited)"
+}
