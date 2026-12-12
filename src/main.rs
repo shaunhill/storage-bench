@@ -41,8 +41,8 @@ enum Cmd {
         /// Rows a scan must return; default `--rows`.
         #[arg(long)]
         expect_rows: Option<u64>,
-        /// After the cold op, repeat it this many times in the same process (other
-        /// keys, caches populated) and report the warm median.
+        /// After the cold op, run it this many times in the same process with new keys,
+        /// then this many times with the cold op's keys, and report both medians.
         #[arg(long, default_value_t = 0)]
         warm: u32,
     },
@@ -151,6 +151,10 @@ struct Measurement {
     warm_requests: Option<s3::Stats>,
     #[serde(default)]
     warm_reps: u32,
+    #[serde(default)]
+    repeat_ms: Option<f64>,
+    #[serde(default)]
+    repeat_requests: Option<s3::Stats>,
 }
 
 #[tokio::main]
@@ -258,6 +262,16 @@ async fn once(
     }
     let warm_requests = if warm > 0 { s3.stats().await } else { None };
     warm_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+    let mut repeat_times = vec![];
+    s3.reset_stats().await;
+    for _ in 0..warm {
+        let t = Instant::now();
+        run_op(opened.as_ref(), &ds, &c.backend, op, seed, expected).await?;
+        repeat_times.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let repeat_requests = if warm > 0 { s3.stats().await } else { None };
+    repeat_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     Ok(Measurement {
         backend: c.backend.clone(),
         op: op.to_string(),
@@ -270,6 +284,8 @@ async fn once(
         warm_ms: warm_times.get(warm_times.len() / 2).copied(),
         warm_requests,
         warm_reps: warm,
+        repeat_ms: repeat_times.get(repeat_times.len() / 2).copied(),
+        repeat_requests,
     })
 }
 
@@ -547,13 +563,28 @@ mod report {
         v[v.len() / 2]
     }
 
+    fn warm_cells(
+        ms: &[&Measurement],
+        time: impl Fn(&Measurement) -> Option<f64>,
+        requests: impl Fn(&Measurement) -> Option<&crate::s3::Stats>,
+    ) -> (String, String) {
+        let times: Vec<f64> = ms.iter().filter_map(|m| time(m)).collect();
+        if times.is_empty() {
+            return ("n/a".into(), "n/a".into());
+        }
+        let gets: Vec<f64> =
+            ms.iter().filter_map(|m| requests(m).map(|r| r.get as f64 / m.warm_reps.max(1) as f64)).collect();
+        let g = if gets.is_empty() { "n/a".into() } else { format!("{:.1}", median(gets)) };
+        (format!("{:.1}", median(times)), g)
+    }
+
     pub fn markdown(results: &[Measurement]) -> String {
         let mut groups: BTreeMap<(String, String), Vec<&Measurement>> = BTreeMap::new();
         for m in results {
             groups.entry((m.op.clone(), m.backend.clone())).or_default().push(m);
         }
         let mut s = String::from(
-            "| Op | Backend | Open ms (median) | Op ms (median) | Total ms (median) | Total ms (max) | GETs | HEADs | LISTs | MB read | Warm ms (median) | Warm GETs/op |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+            "| Op | Backend | Open ms (median) | Op ms (median) | Total ms (median) | Total ms (max) | GETs | HEADs | LISTs | MB read | Warm, new keys ms (median) | Warm, new keys GETs/op | Warm, same keys ms (median) | Warm, same keys GETs/op |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
         );
         for ((op, backend), ms) in groups {
             let open = median(ms.iter().map(|m| m.open_ms).collect());
@@ -564,18 +595,9 @@ mod report {
                 Some(r) => (r.get.to_string(), r.head.to_string(), r.list.to_string(), format!("{:.1}", r.get_bytes as f64 / 1e6)),
                 None => ("n/a".into(), "n/a".into(), "n/a".into(), "n/a".into()),
             };
-            let warm: Vec<f64> = ms.iter().filter_map(|m| m.warm_ms).collect();
-            let (wms, wg) = if warm.is_empty() {
-                ("n/a".to_string(), "n/a".to_string())
-            } else {
-                let wg = ms[0]
-                    .warm_requests
-                    .as_ref()
-                    .map(|r| format!("{:.1}", r.get as f64 / ms[0].warm_reps.max(1) as f64))
-                    .unwrap_or("n/a".into());
-                (format!("{:.1}", median(warm)), wg)
-            };
-            s += &format!("| {op} | {backend} | {open:.1} | {opm:.1} | {tot:.1} | {max:.1} | {g} | {h} | {l} | {mb} | {wms} | {wg} |\n");
+            let (wms, wg) = warm_cells(&ms, |m| m.warm_ms, |m| m.warm_requests.as_ref());
+            let (rms, rg) = warm_cells(&ms, |m| m.repeat_ms, |m| m.repeat_requests.as_ref());
+            s += &format!("| {op} | {backend} | {open:.1} | {opm:.1} | {tot:.1} | {max:.1} | {g} | {h} | {l} | {mb} | {wms} | {wg} | {rms} | {rg} |\n");
         }
         s
     }
