@@ -24,6 +24,7 @@ arrow-array = "59"
 arrow-schema = "59"
 arrow-ipc = "59"
 arrow-select = "59"
+parquet = { version = "59", default-features = false, features = ["arrow"] }
 
 # Backends. Each is optional so a new backend can be added without the others.
 paimon = { version = "0.5.0", features = ["storage-s3"], optional = true }
@@ -31,4 +32,5 @@ slatedb = { version = "0.18.1", features = ["aws"], optional = true }
 object_store = { version = "0.14", features = ["aws"] }
 
 [features]
-default = ["paimon", "slatedb"]
+default = ["paimon", "slatedb", "vortex"]
+vortex = ["paimon", "paimon/vortex"]
