@@ -159,23 +159,28 @@ backends ran one after another, not interleaved.
 
 Cold rows start a fresh process. "Open + read" includes opening the table or database;
 "read only" does not. Medians of 5 runs; epoch writes are medians of 50 epochs; job rows are
-medians of 21 steps in one run. Reads use 200,000 rows in 16 key groups. Formats and settings
+medians of 21 steps in one run. Reads use 200,000 rows in 16 key groups. "New key" warm reads use other keys in the same process; "same key again" repeats the cold read's keys. "No S3 latency" rows ran against the simulator with 0 ms per request and no bandwidth limit, so they show format and decode cost on their own; moto still costs a few ms per request. Formats and settings
 for each column are in the table at the top of this file.
 
 | Measurement (ms unless noted) | Arrow files | Parquet segments (current tables) | Arrow state (current state) | Paimon Parquet | Paimon Parquet + cache | Paimon ORC | Paimon ORC + cache | Paimon Avro | Paimon Avro + cache | Paimon Vortex | Paimon Vortex + cache | SlateDB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Cold open only | 24 | 47 | 48 | 119 | 140 | 115 | 144 | 118 | 141 | 118 | 142 | 593 |
-| Cold 1-key lookup, read only | 98 | 455 | 56 | 197 | 240 | 374 | 289 | 199 | 266 | 176 | 247 | 90 |
-| Cold 1-key lookup, open + read | 122 | 502 | 104 | 315 | 380 | 492 | 432 | 316 | 407 | 296 | 389 | 684 |
-| Warm 1-key lookup, read only | 97 | 438 | 54 | 199 | 99 | 372 | 145 | 192 | 120 | 174 | 102 | 29 |
-| Cold 100-key lookup, read only | 140 | 470 | 437 | 259 | 289 | 553 | 354 | 503 | 557 | 212 | 276 | 714 |
-| Cold 100-key lookup, open + read | 164 | 519 | 484 | 379 | 428 | 671 | 496 | 624 | 698 | 329 | 415 | 1,385 |
-| Warm 100-key lookup, read only | 140 | 441 | 24 | 221 | 106 | 557 | 100 | 484 | 338 | 214 | 102 | 532 |
-| Cold range read of 1,000 keys, read only | 146 | 458 | 431 | 243 | 278 | 555 | 346 | 528 | 578 | 216 | 287 | 1,046 |
-| Cold range read of 1,000 keys, open + read | 170 | 506 | 477 | 360 | 418 | 677 | 489 | 646 | 719 | 335 | 430 | 1,762 |
+| Cold open only | 25 | 49 | 49 | 120 | 142 | 118 | 142 | 121 | 141 | 116 | 138 | 606 |
+| Cold 1-key lookup, read only | 100 | 472 | 61 | 200 | 244 | 385 | 286 | 205 | 268 | 171 | 239 | 100 |
+| Cold 1-key lookup, open + read | 124 | 520 | 109 | 321 | 386 | 505 | 428 | 326 | 409 | 286 | 376 | 699 |
+| Warm 1-key lookup, new key, read only | 99 | 448 | 57 | 200 | 100 | 382 | 144 | 198 | 122 | 167 | 100 | 28 |
+| Warm 1-key lookup, same key again, read only | 97 | 445 | 1 | 173 | 73 | 381 | 74 | 199 | 94 | 168 | 71 | 0 |
+| Cold 100-key lookup, read only | 145 | 466 | 446 | 254 | 295 | 542 | 348 | 507 | 507 | 203 | 271 | 729 |
+| Cold 100-key lookup, open + read | 169 | 514 | 497 | 374 | 437 | 659 | 490 | 627 | 648 | 318 | 410 | 1,374 |
+| Warm 100-key lookup, new keys, read only | 144 | 447 | 32 | 218 | 110 | 540 | 98 | 458 | 340 | 201 | 101 | 544 |
+| Warm 100-key lookup, same keys again, read only | 143 | 449 | 30 | 222 | 110 | 530 | 97 | 468 | 322 | 200 | 100 | 0.7 |
+| Cold range read of 1,000 keys, read only | 142 | 460 | 445 | 252 | 293 | 519 | 342 | 491 | 495 | 207 | 272 | 1,052 |
+| Cold range read of 1,000 keys, open + read | 167 | 508 | 493 | 373 | 434 | 636 | 484 | 614 | 635 | 322 | 409 | 1,726 |
 | Cold full scan of 200,000 rows, read only | 140 | 456 | 444 | 257 | 298 | 560 | 346 | 514 | 550 | 210 | 289 | not run (about 184,000 open + read earlier) |
 | Cold full scan of 200,000 rows, open + read | 164 | 505 | 492 | 376 | 443 | 677 | 490 | 635 | 692 | 329 | 432 | not run |
-| S3 GETs, cold 100-key lookup, open + read (count) | 17 | 3 | 2 | 39 | 23 | 151 | 39 | 23 | 23 | 23 | 23 | 151 |
+| S3 GETs, cold 100-key lookup, open + read (count) | 17 | 3 | 2 | 39 | 23 | 151 | 39 | 23 | 23 | 23 | 23 | 152 |
+| No S3 latency: cold 1-key lookup, read only | 11 | 84 | 14 | 23 | not run | 40 | not run | 38 | not run | 18 | not run | 44 |
+| No S3 latency: cold 100-key lookup, read only | 54 | 78 | 74 | 88 | not run | 311 | not run | 268 | not run | 62 | not run | 591 |
+| No S3 latency: cold full scan, read only | 56 | 74 | 64 | 79 | not run | 297 | not run | 255 | not run | 55 | not run | 27,160 (1 run) |
 | Write + checkpoint per epoch | 638 | 747 | 69 | 1,963 | 1,128 | 1,938 | 1,078 | 1,867 | 1,065 | 1,898 | 1,128 | 36 |
 | S3 PUTs per epoch (count) | 17 | 2 | 2 | 37 | 37 | 37 | 37 | 37 | 37 | 37 | 37 | 1 |
 | S3 GETs per epoch (count) | 2 | 26 | 0.7 | 66 | 9 | 66 | 9 | 66 | 9 | 66 | 9 | 0.4 |
@@ -206,20 +211,24 @@ possible" says why. The Paimon row holds for all four file formats, cached or no
 
 ### What the numbers show
 
-- **The current state format is the second-fastest state store here.** `arrow-state` checkpoints
-  in 69 ms with 2 PUTs, within 2× of SlateDB (36 ms, 1 PUT), and its lookups barely change over 50
-  epochs (284 → 350 ms) because it writes a new base. Its cold reads are whole-file GETs, so a 100-key lookup
-  costs 437 ms read only at 200,000 rows; warm, the decoded parts answer in 24 ms with no GETs.
+- **The current state format wins where it reads little or nothing.** `arrow-state` checkpoints
+  in 69 ms with 2 PUTs because it writes one change file and one small record and reads nothing
+  first; the real design also fences that commit with one conditional write in its control plane,
+  which this backend leaves out. A cold 1-key lookup is one ranged GET of one key group's part.
+  A cold 100-key lookup reads the whole 27 MB base (446 ms), slower than `arrow-files` and Paimon.
+  Repeated keys answer in about 1 ms from its in-memory decoded parts, like a worker's state cache.
 - **The current table format reads every segment for every lookup.** `parquet-segments` has no
   key pruning, and each commit lists the manifest and reads every entry to check its commit key,
   so commit GETs grow with history (26 per epoch in this run).
-- **Vortex is the fastest Paimon format for cold reads**, then Parquet. ORC is the slowest: the
-  Rust ORC reader makes 151 GETs for a 100-key lookup against 23 to 39 for the others, and with
-  no cache an ORC lookup after 50 epochs takes 18.7 s. Avro reads more slowly than Parquet and
-  Vortex but writes the smallest files (4.2 MB against 6.0 for Parquet, 15.6 for Vortex, 23.5 for
-  ORC after 50 epochs).
+- **Vortex is the fastest Paimon format, but requests hide it.** With no S3 latency, Vortex decodes
+  a 100-key lookup in 62 ms against 88 for Parquet, 268 for Avro and 311 for ORC. At 20 ms per
+  request the gap shrinks, and with the cache Parquet and Vortex make the same 23 GETs and land
+  within 10%. ORC's Rust reader makes 151 GETs for a 100-key lookup against 23 to 39 for the
+  others, and with no cache an ORC lookup after 50 epochs takes 18.7 s. Avro writes the smallest
+  files (4.2 MB against 6.0 for Parquet, 15.6 for Vortex, 23.5 for ORC after 50 epochs).
 - **The cache matters more than the format.** With the cache, Parquet, ORC and Vortex answer warm
-  100-key lookups in about 100 ms with 1 GET (Avro in 338 ms, decoding dominates), and every
+  100-key lookups in about 100 ms with 1 GET (Avro in about 330 ms, decoding dominates); the cache
+  costs about 20 ms more to open and about 40 ms more on the first cold read, and every
   format writes an epoch in about 1.1 s instead of about 1.9 s.
 - **The table formats don't compact here, so reads decay.** After 50 epochs a 100-key lookup is
   5 to 33 times slower on `arrow-files`, `parquet-segments` and every Paimon variant. SlateDB and
