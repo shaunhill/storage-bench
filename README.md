@@ -228,7 +228,8 @@ possible" says why. The Paimon row holds for all four file formats, cached or no
   files (4.2 MB against 6.0 for Parquet, 15.6 for Vortex, 23.5 for ORC after 50 epochs).
 - **The cache matters more than the format.** With the cache, Parquet, ORC and Vortex answer warm
   100-key lookups in about 100 ms with 1 GET (Avro in about 330 ms, decoding dominates); the cache
-  costs about 20 ms more to open and about 40 ms more on the first cold read, and every
+  costs about 20 ms more to open and up to 70 ms more on the first cold read, except for ORC, where
+  it cuts a 100-key lookup from 151 GETs to 39, and every
   format writes an epoch in about 1.1 s instead of about 1.9 s.
 - **The table formats don't compact here, so reads decay.** After 50 epochs a 100-key lookup is
   5 to 33 times slower on `arrow-files`, `parquet-segments` and every Paimon variant. SlateDB and
