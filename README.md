@@ -148,6 +148,28 @@ Ubuntu 24.04) against the S3 simulator on the same machine at 20 ms per GET, 30 
 and 80 MB/s per GET. Read the numbers as relative. They are not real S3 latencies, the host is
 shared, and backends ran one after another, not interleaved.
 
+### Comparison
+
+Medians of 5 runs; epoch writes are medians of 50 epochs; job rows are medians of 21 steps in one run. Sources: `results/traits/`.
+
+| Measurement (ms unless noted; simulated S3, 20 ms per request, 4-CPU cloud container) | Arrow files | Paimon | Paimon + cache | SlateDB |
+| --- | --- | --- | --- | --- |
+| Cold open | 29 | 127 | 152 | 668 |
+| Cold 1-key lookup (open + read) | 136 | 336 | 414 | 777 |
+| Warm 1-key lookup | 106 | 205 | 105 | 31 |
+| Cold 100-key lookup | 200 | 419 | 481 | 1,547 |
+| Warm 100-key lookup | 169 | 239 | 127 | 690 |
+| Cold range read, 1,000 keys | 194 | 413 | 466 | 1,923 |
+| Cold full scan, 200,000 rows | 177 | 408 | 453 | not run: about 184,000 in an earlier run |
+| S3 GETs, cold 100-key lookup (count) | 17 | 39 | 23 | 150 |
+| Write + checkpoint per epoch | 667 | 2,122 | 1,204 | 42 |
+| S3 PUTs per epoch (count) | 17 | 37 | 37 | 1 |
+| Cold 100-key lookup, 100,000 rows, before epochs | 157 | 397 | 444 | 1,110 |
+| Same lookup after 50 epochs | 2,738 | 5,754 | 3,517 | 1,071 |
+| Read one version's changes (streaming job step) | 99 | 330 | 209 | n/a: keeps current values only, no versions |
+| Job checkpoint (state + cursor) | 681 | 1,655 | 1,150 | 39 |
+| Two writers race, one wins | pass | fail: both commit (atomic check is private in paimon-rust 0.5) | fail: same | n/a: single writer by design |
+
 ### What each backend can do
 
 Each row is a use case the harness exercises end to end (`check` and `jobs`). "Not
