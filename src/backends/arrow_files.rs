@@ -48,7 +48,7 @@ enum Put {
     Taken,
 }
 
-fn group_of(key: i64, groups: u32) -> u32 {
+pub(crate) fn group_of(key: i64, groups: u32) -> u32 {
     (key as u64 % groups as u64) as u32
 }
 
@@ -150,7 +150,7 @@ impl ArrowFiles {
     }
 }
 
-fn merge(files: Vec<Vec<RecordBatch>>) -> Result<Vec<RecordBatch>> {
+pub(crate) fn merge(files: Vec<Vec<RecordBatch>>) -> Result<Vec<RecordBatch>> {
     let batches: Vec<RecordBatch> = files.into_iter().flatten().collect();
     let mut latest: HashMap<i64, (usize, u32)> = HashMap::new();
     for (bi, b) in batches.iter().enumerate() {
