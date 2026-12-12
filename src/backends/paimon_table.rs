@@ -7,7 +7,7 @@ use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use paimon::catalog::Identifier;
-use paimon::spec::{BigIntType, DataType, Datum, DoubleType, PredicateBuilder, Schema, VarCharType};
+use paimon::spec::{BigIntType, CommitKind, DataType, Datum, DoubleType, PredicateBuilder, Schema, VarCharType};
 use paimon::table::{DataSplit, IncrementalScanMode};
 use paimon::{Catalog, CatalogFactory, CatalogOptions, Options};
 
@@ -19,6 +19,16 @@ const KIND: &str = "__kind";
 pub struct PaimonTable {
     options: Vec<(String, String)>,
     table_options: Vec<(String, String)>,
+    compact_every: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Compaction {
+    /// The library's default: compaction runs inside each data commit when its triggers fire.
+    Inline,
+    /// `write-only=true`; a separate compaction runs after every `k`th commit.
+    Every(u64),
+    Off,
 }
 
 impl PaimonTable {
@@ -49,7 +59,19 @@ impl PaimonTable {
         if let Some(k) = &s3.session_token {
             o.push(("s3.session-token".into(), k.clone()));
         }
-        Self { options: o, table_options: vec![] }
+        Self { options: o, table_options: vec![], compact_every: None }
+    }
+
+    pub fn with_compaction(mut self, c: Compaction) -> Self {
+        match c {
+            Compaction::Inline => {}
+            Compaction::Every(k) => {
+                self.table_options.push(("write-only".into(), "true".into()));
+                self.compact_every = Some(k);
+            }
+            Compaction::Off => self.table_options.push(("write-only".into(), "true".into())),
+        }
+        self
     }
 
     pub fn with_format(mut self, format: &str, compression: &str) -> Self {
@@ -100,12 +122,13 @@ impl TableStore for PaimonTable {
 
     async fn open(&self) -> Result<Arc<dyn Table>> {
         let table = self.catalog().await?.get_table(&ident()).await?;
-        Ok(Arc::new(OpenTable { table }))
+        Ok(Arc::new(OpenTable { table, compact_every: self.compact_every }))
     }
 }
 
 struct OpenTable {
     table: paimon::table::Table,
+    compact_every: Option<u64>,
 }
 
 enum PaimonSplit {
@@ -147,14 +170,30 @@ impl OpenTable {
         Ok(self.table.snapshot_manager().get_latest_snapshot_id().await?.map(|v| v as Version))
     }
 
+    /// The head, if the newest data snapshot under any compaction snapshots is this key's.
     async fn made_by(&self, key: &CommitKey) -> Result<Option<Version>> {
-        Ok(self
-            .table
-            .snapshot_manager()
-            .get_latest_snapshot()
-            .await?
-            .filter(|s| s.commit_user() == key.writer && s.commit_identifier() == key.seq as i64)
-            .map(|s| s.id() as Version))
+        let snapshots = self.table.snapshot_manager();
+        let Some(head) = snapshots.get_latest_snapshot().await? else { return Ok(None) };
+        let mut s = head.clone();
+        while matches!(s.commit_kind(), CommitKind::COMPACT) && s.id() > 1 {
+            s = snapshots.get_snapshot(s.id() - 1).await?;
+        }
+        Ok(Some(head.id() as Version).filter(|_| s.commit_user() == key.writer && s.commit_identifier() == key.seq as i64))
+    }
+
+    async fn compact(&self) -> Result<()> {
+        let builder = self.table.new_compact_builder();
+        let plan = builder.new_planner()?.plan().await?;
+        if plan.tasks().is_empty() {
+            return Ok(());
+        }
+        let executor = builder.new_executor()?;
+        let mut results = Vec::with_capacity(plan.tasks().len());
+        for task in plan.tasks() {
+            results.push(executor.execute(task).await?);
+        }
+        builder.new_commit()?.commit_compact(results).await?;
+        Ok(())
     }
 }
 
@@ -190,6 +229,9 @@ impl Table for OpenTable {
             .collect();
         let builder = self.table.new_write_builder().with_commit_user(key.writer.clone())?;
         builder.new_commit().filter_and_commit_with_identifier(msgs, key.seq as i64).await?;
+        if self.compact_every.is_some_and(|k| key.seq % k == 0) {
+            self.compact().await?;
+        }
         match self.made_by(&key).await? {
             Some(v) => Ok(v),
             None => anyhow::bail!("commit {key:?} is not the newest snapshot: another writer committed after it"),

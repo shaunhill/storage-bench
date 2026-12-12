@@ -1,7 +1,7 @@
 pub mod arrow_files;
 pub mod arrow_state;
 pub mod parquet_segments;
-#[cfg(feature = "paimon")]
+#[cfg(feature = "paimon-api")]
 pub mod paimon_table;
 #[cfg(feature = "slatedb")]
 pub mod slatedb_kv;
@@ -15,8 +15,19 @@ use crate::table_state::TableState;
 
 pub fn names() -> Vec<&'static str> {
     let mut v = vec!["arrow-files", "parquet-segments", "arrow-state"];
-    #[cfg(feature = "paimon")]
+    #[cfg(feature = "paimon-api")]
     v.extend(["paimon-parquet", "paimon-parquet-cached", "paimon-orc", "paimon-orc-cached", "paimon-avro", "paimon-avro-cached"]);
+    #[cfg(feature = "paimon-compaction")]
+    v.extend([
+        "paimon-parquet-inline",
+        "paimon-parquet-inline-cached",
+        "paimon-parquet-every10",
+        "paimon-parquet-every10-cached",
+        "paimon-vortex-inline",
+        "paimon-vortex-inline-cached",
+        "paimon-vortex-every10",
+        "paimon-vortex-every10-cached",
+    ]);
     #[cfg(feature = "vortex")]
     v.extend(["paimon-vortex", "paimon-vortex-cached"]);
     #[cfg(feature = "slatedb")]
@@ -30,7 +41,7 @@ pub fn state(name: &str, s3: &S3Config, prefix: &str) -> Result<Box<dyn StateSto
         "arrow-files" => Box::new(TableState { store: arrow_files::ArrowFiles::new(s3, prefix)?, writer }),
         "parquet-segments" => Box::new(TableState { store: parquet_segments::ParquetSegments::new(s3, prefix)?, writer }),
         "arrow-state" => Box::new(arrow_state::ArrowState::new(s3, prefix)?),
-        #[cfg(feature = "paimon")]
+        #[cfg(feature = "paimon-api")]
         p if p.starts_with("paimon-") => Box::new(TableState { store: paimon(p, s3, prefix)?, writer }),
         #[cfg(feature = "slatedb")]
         "slatedb" => Box::new(slatedb_kv::SlateKv::new(s3, prefix)?),
@@ -42,26 +53,34 @@ pub fn table(name: &str, s3: &S3Config, prefix: &str) -> Result<Option<Box<dyn T
     Ok(match name {
         "arrow-files" => Some(Box::new(arrow_files::ArrowFiles::new(s3, prefix)?)),
         "parquet-segments" => Some(Box::new(parquet_segments::ParquetSegments::new(s3, prefix)?)),
-        #[cfg(feature = "paimon")]
+        #[cfg(feature = "paimon-api")]
         p if p.starts_with("paimon-") => Some(Box::new(paimon(p, s3, prefix)?)),
         _ => None,
     })
 }
 
-/// `paimon-<format>[-cached]`, with paimon-rust 0.5's default compression where it can write one.
-#[cfg(feature = "paimon")]
+/// `paimon-<format>[-inline|-every<k>][-cached]`; no suffix means no compaction.
+#[cfg(feature = "paimon-api")]
 fn paimon(name: &str, s3: &S3Config, prefix: &str) -> Result<paimon_table::PaimonTable> {
     let rest = name.trim_start_matches("paimon-");
-    let (format, cached) = match rest.strip_suffix("-cached") {
+    let (rest, cached) = match rest.strip_suffix("-cached") {
         Some(f) => (f, true),
         None => (rest, false),
+    };
+    let (format, compaction) = match rest.split_once('-') {
+        None => (rest, paimon_table::Compaction::Off),
+        Some((f, "inline")) => (f, paimon_table::Compaction::Inline),
+        Some((f, every)) => match every.strip_prefix("every").and_then(|k| k.parse().ok()) {
+            Some(k) => (f, paimon_table::Compaction::Every(k)),
+            None => bail!("unknown paimon compaction {every}"),
+        },
     };
     let compression = match format {
         "parquet" | "avro" => "zstd",
         "orc" | "vortex" => "none",
         other => bail!("unknown paimon format {other}"),
     };
-    let t = paimon_table::PaimonTable::new(s3, prefix).with_format(format, compression);
+    let t = paimon_table::PaimonTable::new(s3, prefix).with_format(format, compression).with_compaction(compaction);
     Ok(if cached { t.with_cache("*") } else { t })
 }
 
