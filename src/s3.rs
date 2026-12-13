@@ -80,8 +80,21 @@ impl S3Config {
         }
     }
 
+    /// With `BENCH_TRACE` set, starts a named phase in the simulator's request trace.
+    pub async fn mark(&self, label: &str) {
+        mark(label).await
+    }
+
     pub async fn stats(&self) -> Option<Stats> {
         let u = self.stats_url.as_ref()?;
         reqwest::get(format!("{u}/__stats")).await.ok()?.json().await.ok()
     }
+}
+
+/// See [`S3Config::mark`]; for code that holds no `S3Config`.
+pub async fn mark(label: &str) {
+    let Some(url) = std::env::var("BENCH_STATS_URL").ok().filter(|_| std::env::var_os("BENCH_TRACE").is_some()) else {
+        return;
+    };
+    let _ = reqwest::Client::new().post(format!("{url}/__mark")).query(&[("label", label)]).send().await;
 }

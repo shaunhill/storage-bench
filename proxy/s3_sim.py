@@ -2,6 +2,8 @@
   GET  /__stats   -> JSON counters
   POST /__reset   -> zero the counters
   POST /__config?get_ms=..&put_ms=..&other_ms=..&mbps=..  -> change delays at runtime
+  GET  /__trace[?clear=1]  -> JSON list of requests: [start_ms, end_ms, op, key, bytes]; clear=1 empties it
+  POST /__mark?label=..  -> add a phase marker to the trace
 
 mbps: per-request GET bandwidth in MB/s (0 = unlimited).
 """
@@ -16,6 +18,8 @@ from werkzeug.serving import run_simple
 
 LOCK = threading.Lock()
 STATS = {}
+TRACE = []
+T0 = time.monotonic()
 DELAY = {"get_ms": 0.0, "put_ms": 0.0, "other_ms": 0.0, "mbps": 0.0}
 
 
@@ -23,6 +27,10 @@ def _reset():
     with LOCK:
         STATS.clear()
         STATS.update({"GET": 0, "PUT": 0, "HEAD": 0, "LIST": 0, "DELETE": 0, "POST": 0, "get_bytes": 0})
+
+
+def _ms():
+    return (time.monotonic() - T0) * 1000.0
 
 
 def _op(environ):
@@ -46,6 +54,20 @@ class Middleware:
                 body = json.dumps(STATS).encode()
             start_response("200 OK", [("Content-Type", "application/json")])
             return [body]
+        if path == "/__trace":
+            with LOCK:
+                body = json.dumps(TRACE).encode()
+                if "clear=1" in environ.get("QUERY_STRING", ""):
+                    TRACE.clear()
+            start_response("200 OK", [("Content-Type", "application/json")])
+            return [body]
+        if path == "/__mark":
+            label = parse_qs(environ.get("QUERY_STRING", "")).get("label", [""])[0]
+            now = _ms()
+            with LOCK:
+                TRACE.append([now, now, "MARK", label, 0])
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [b"ok"]
         if path == "/__reset":
             _reset()
             start_response("200 OK", [("Content-Type", "text/plain")])
@@ -59,6 +81,7 @@ class Middleware:
             return [json.dumps(DELAY).encode()]
 
         op = _op(environ)
+        start = _ms()
         delay = DELAY["get_ms"] if op in ("GET", "HEAD") else DELAY["put_ms"] if op == "PUT" else DELAY["other_ms"]
         if delay:
             time.sleep(delay / 1000.0)
@@ -77,6 +100,7 @@ class Middleware:
         if DELAY["mbps"] and op == "GET":
             time.sleep(size[0] / (DELAY["mbps"] * 1e6))
         with LOCK:
+            TRACE.append([start, _ms(), op, path, size[0]])
             STATS[op] = STATS.get(op, 0) + 1
             if op == "GET":
                 STATS["get_bytes"] += size[0]

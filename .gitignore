@@ -3,3 +3,4 @@
 *.log
 done.flag
 report-*.md
+/.venv

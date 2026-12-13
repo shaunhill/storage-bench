@@ -89,8 +89,10 @@ impl State for OpenTableState {
 
     async fn checkpoint(&mut self, epoch: u64) -> Result<CheckpointRef> {
         let rows = std::mem::take(&mut self.buffer);
+        crate::s3::mark("stage").await;
         let staged = self.table.stage(rows).await?;
         let key = CommitKey { writer: self.writer.clone(), seq: epoch };
+        crate::s3::mark("commit").await;
         let v = self.table.commit(vec![staged], self.head, key).await?;
         self.head = Some(v);
         self.read_at = ReadAt::Latest;
