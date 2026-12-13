@@ -6,6 +6,11 @@
 "rounds" is the longest chain of requests where each starts after the previous one ended:
 the number of round trips on the critical path. With 20 ms per request, a phase can't be
 faster than about rounds x 20 ms, however many requests run beside them.
+
+"ideal ms" is the same critical path with each request taking only its configured latency
+plus bytes at the configured bandwidth. The simulator spends a few ms of Python CPU per
+request, so when many requests run at once they queue; wall minus ideal is that queueing,
+which real S3 would not add.
 """
 import argparse
 import json
@@ -15,11 +20,16 @@ from collections import Counter
 
 
 def load(src):
+    """Returns (trace, simulator config)."""
     if src.startswith("http"):
-        with urllib.request.urlopen(src.rstrip("/") + "/__trace") as r:
-            return json.load(r)
+        base = src.rstrip("/")
+        with urllib.request.urlopen(base + "/__trace") as r:
+            trace = json.load(r)
+        with urllib.request.urlopen(base + "/__config") as r:
+            return trace, json.load(r)
     with open(src) as f:
-        return json.load(f)
+        saved = json.load(f)
+    return (saved["trace"], saved["config"]) if isinstance(saved, dict) else (saved, {})
 
 
 def phases(trace):
@@ -34,12 +44,24 @@ def phases(trace):
     yield name, reqs
 
 
-def rounds(reqs):
+def critical_path(reqs, cost):
+    """Longest chain of requests that ran one after another, each weighted by cost(request)."""
     reqs = sorted(reqs, key=lambda r: r[1])
-    depth = []
-    for i, (s, e, *_) in enumerate(reqs):
-        depth.append(1 + max((depth[j] for j in range(i) if reqs[j][1] <= s), default=0))
-    return max(depth, default=0)
+    best = []
+    for i, r in enumerate(reqs):
+        best.append(cost(r) + max((best[j] for j in range(i) if reqs[j][1] <= r[0]), default=0))
+    return max(best, default=0)
+
+
+def ideal_ms(cfg):
+    def cost(r):
+        op, size = r[2], r[4]
+        ms = cfg.get("get_ms", 0) if op in ("GET", "HEAD") else cfg.get("put_ms", 0) if op == "PUT" else cfg.get("other_ms", 0)
+        if op == "GET" and cfg.get("mbps"):
+            ms += size / (cfg["mbps"] * 1e3)
+        return ms
+
+    return cost
 
 
 def max_in_flight(reqs):
@@ -62,20 +84,22 @@ def main():
     p.add_argument("--requests", action="store_true", help="list every request")
     p.add_argument("--save", help="write the raw trace here")
     a = p.parse_args()
-    trace = load(a.src)
+    trace, cfg = load(a.src)
     if a.save:
         with open(a.save, "w") as f:
-            json.dump(trace, f)
-    print("| Phase | Wall ms | Requests | Rounds | Max in flight | Busy ms | By op |")
+            json.dump({"trace": trace, "config": cfg}, f)
+    cost = ideal_ms(cfg)
+    print("| Phase | Wall ms | Ideal ms | Requests | Rounds | Max in flight | By op |")
     print("| --- | --- | --- | --- | --- | --- | --- |")
     for name, reqs in phases(trace):
         if not reqs:
             print(f"| {name} | 0 | 0 | 0 | 0 | 0 | |")
             continue
         wall = max(r[1] for r in reqs) - min(r[0] for r in reqs)
-        busy = sum(r[1] - r[0] for r in reqs)
+        ideal = critical_path(reqs, cost)
+        rounds = critical_path(reqs, lambda r: 1)
         ops = " ".join(f"{k}:{v}" for k, v in sorted(Counter(r[2] for r in reqs).items()))
-        print(f"| {name} | {wall:.0f} | {len(reqs)} | {rounds(reqs)} | {max_in_flight(reqs)} | {busy:.0f} | {ops} |")
+        print(f"| {name} | {wall:.0f} | {ideal:.0f} | {len(reqs)} | {rounds} | {max_in_flight(reqs)} | {ops} |")
         if a.requests:
             t0 = min(r[0] for r in reqs)
             for s, e, op, key, size in sorted(reqs, key=lambda r: r[0]):
