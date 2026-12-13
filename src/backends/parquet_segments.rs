@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use arrow_array::RecordBatch;
@@ -23,11 +24,18 @@ pub const READS_IN_FLIGHT: usize = 16;
 pub struct ParquetSegments {
     store: Arc<dyn ObjectStore>,
     prefix: String,
+    /// Decoded segments by path; segments never change once written. `None` reads every time.
+    cache: Option<Arc<Mutex<HashMap<String, Vec<RecordBatch>>>>>,
 }
 
 impl ParquetSegments {
     pub fn new(s3: &S3Config, prefix: &str) -> Result<Self> {
-        Ok(Self { store: s3.object_store()?, prefix: prefix.to_string() })
+        Ok(Self { store: s3.object_store()?, prefix: prefix.to_string(), cache: None })
+    }
+
+    pub fn cached(mut self) -> Self {
+        self.cache = Some(Arc::default());
+        self
     }
 }
 
@@ -117,10 +125,18 @@ impl ParquetSegments {
         stream::iter(paths)
             .map(|p| {
                 let store = self.store.clone();
+                let cache = self.cache.clone();
                 async move {
-                    let bytes: Bytes = store.get(&Path::from(p)).await?.bytes().await?;
+                    if let Some(hit) = cache.as_ref().and_then(|c| c.lock().unwrap().get(&p).cloned()) {
+                        return Ok(hit);
+                    }
+                    let bytes: Bytes = store.get(&Path::from(p.as_str())).await?.bytes().await?;
                     let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?.build()?;
-                    Ok::<_, anyhow::Error>(reader.collect::<Result<Vec<_>, _>>()?)
+                    let batches = reader.collect::<Result<Vec<_>, _>>()?;
+                    if let Some(c) = &cache {
+                        c.lock().unwrap().insert(p, batches.clone());
+                    }
+                    Ok::<_, anyhow::Error>(batches)
                 }
             })
             .buffered(READS_IN_FLIGHT)

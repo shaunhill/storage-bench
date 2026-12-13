@@ -8,11 +8,16 @@ use arrow_array::{
 };
 use async_trait::async_trait;
 use futures::{stream, StreamExt, TryStreamExt};
-use slatedb::{object_store::ObjectStore, Db, WriteBatch};
+use slatedb::config::{DbReaderOptions, ScanOptions};
+use slatedb::{object_store::ObjectStore, Db, DbIterator, DbReader, DbReaderMode, WriteBatch};
 
 use crate::dataset::Dataset;
 use crate::s3::S3Config;
 use crate::storage::{weights, CheckpointRef, State, StateStore, TableDef};
+
+// The defaults fetch one 4 KB block per request, one request at a time.
+const SCAN_READ_AHEAD_BYTES: usize = 1 << 20;
+const SCAN_FETCH_TASKS: usize = 8;
 
 pub struct SlateKv {
     store: Arc<dyn ObjectStore>,
@@ -38,12 +43,49 @@ impl StateStore for SlateKv {
     async fn open(&self, at: Option<CheckpointRef>) -> Result<Box<dyn State>> {
         anyhow::ensure!(at.is_none(), "slatedb backend opens only the latest state, not checkpoint {at:?}");
         let db = Db::open(self.prefix.clone(), self.store.clone()).await?;
-        Ok(Box::new(OpenKv { db: Arc::new(db), buffer: vec![] }))
+        Ok(Box::new(OpenKv { db: Arc::new(Handle::Writer(db)), buffer: vec![] }))
+    }
+
+    // A reader neither fences the writer nor runs a compactor; its checkpoint keeps the writer's
+    // garbage collection off the files it reads.
+    async fn open_reader(&self) -> Result<Box<dyn State>> {
+        let mode = DbReaderMode::ManagedCheckpoint;
+        let reader = DbReader::open(self.prefix.clone(), self.store.clone(), mode, DbReaderOptions::default()).await?;
+        Ok(Box::new(OpenKv { db: Arc::new(Handle::Reader(reader)), buffer: vec![] }))
+    }
+}
+
+enum Handle {
+    Writer(Db),
+    Reader(DbReader),
+}
+
+impl Handle {
+    async fn get(&self, key: [u8; 8]) -> Result<Option<bytes::Bytes>> {
+        Ok(match self {
+            Handle::Writer(db) => db.get(key).await?,
+            Handle::Reader(r) => r.get(key).await?,
+        })
+    }
+
+    async fn scan<R: slatedb::ByteRangeBounds + Send>(&self, range: R) -> Result<DbIterator> {
+        let opts = ScanOptions { read_ahead_bytes: SCAN_READ_AHEAD_BYTES, max_fetch_tasks: SCAN_FETCH_TASKS, ..Default::default() };
+        Ok(match self {
+            Handle::Writer(db) => db.scan_with_options(range, &opts).await?,
+            Handle::Reader(r) => r.scan_with_options(range, &opts).await?,
+        })
+    }
+
+    fn writer(&self) -> Result<&Db> {
+        match self {
+            Handle::Writer(db) => Ok(db),
+            Handle::Reader(_) => anyhow::bail!("slatedb state was opened read-only"),
+        }
     }
 }
 
 struct OpenKv {
-    db: Arc<Db>,
+    db: Arc<Handle>,
     buffer: Vec<RecordBatch>,
 }
 
@@ -138,13 +180,17 @@ impl State for OpenKv {
                 }
             }
         }
-        self.db.write(wb).await?;
-        self.db.flush().await?;
+        let db = self.db.writer()?;
+        db.write(wb).await?;
+        db.flush().await?;
         Ok(CheckpointRef(epoch.to_string()))
     }
 
     async fn close(self: Box<Self>) -> Result<()> {
-        self.db.close().await?;
+        match self.db.as_ref() {
+            Handle::Writer(db) => db.close().await?,
+            Handle::Reader(r) => r.close().await?,
+        }
         Ok(())
     }
 }

@@ -170,15 +170,15 @@ impl OpenTable {
         Ok(self.table.snapshot_manager().get_latest_snapshot_id().await?.map(|v| v as Version))
     }
 
-    /// The head, if the newest data snapshot under any compaction snapshots is this key's.
-    async fn made_by(&self, key: &CommitKey) -> Result<Option<Version>> {
+    /// The head, and whether the newest data snapshot under any compaction snapshots is this key's.
+    async fn head_made_by(&self, key: &CommitKey) -> Result<(Option<Version>, bool)> {
         let snapshots = self.table.snapshot_manager();
-        let Some(head) = snapshots.get_latest_snapshot().await? else { return Ok(None) };
+        let Some(head) = snapshots.get_latest_snapshot().await? else { return Ok((None, false)) };
         let mut s = head.clone();
         while matches!(s.commit_kind(), CommitKind::COMPACT) && s.id() > 1 {
             s = snapshots.get_snapshot(s.id() - 1).await?;
         }
-        Ok(Some(head.id() as Version).filter(|_| s.commit_user() == key.writer && s.commit_identifier() == key.seq as i64))
+        Ok((Some(head.id() as Version), s.commit_user() == key.writer && s.commit_identifier() == key.seq as i64))
     }
 
     async fn compact(&self) -> Result<()> {
@@ -215,15 +215,13 @@ impl Table for OpenTable {
     }
 
     async fn commit(&self, staged: Vec<Staged>, expected: Option<Version>, key: CommitKey) -> Result<Version> {
-        if let Some(v) = self.made_by(&key).await? {
+        let (found, mine) = self.head_made_by(&key).await?;
+        if let (Some(v), true) = (found, mine) {
             return Ok(v);
         }
         // paimon-rust 0.5 keeps `commit_if_latest_snapshot` crate-private, so a commit racing this check is not caught.
-        if expected.is_some() {
-            let found = self.latest().await?;
-            if found != expected {
-                return Err(StorageError::Conflict { expected, found }.into());
-            }
+        if expected.is_some() && found != expected {
+            return Err(StorageError::Conflict { expected, found }.into());
         }
         let msgs = staged
             .into_iter()
@@ -234,9 +232,9 @@ impl Table for OpenTable {
         if self.compact_every.is_some_and(|k| key.seq % k == 0) {
             self.compact().await?;
         }
-        match self.made_by(&key).await? {
-            Some(v) => Ok(v),
-            None => anyhow::bail!("commit {key:?} is not the newest snapshot: another writer committed after it"),
+        match self.head_made_by(&key).await? {
+            (Some(v), true) => Ok(v),
+            _ => anyhow::bail!("commit {key:?} is not the newest snapshot: another writer committed after it"),
         }
     }
 

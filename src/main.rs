@@ -248,9 +248,11 @@ async fn once(
     let ds = dataset(c);
     let expected = expect_rows.unwrap_or(ds.rows);
     s3.reset_stats().await;
+    s3.mark(&format!("{} open", c.backend)).await;
     let t0 = Instant::now();
-    let opened = b.open(None).await.context("open")?;
+    let opened = b.open_reader().await.context("open")?;
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    s3.mark(&format!("{} {op} cold", c.backend)).await;
     let t1 = Instant::now();
     let rows_returned = run_op(opened.as_ref(), &ds, &c.backend, op, seed, expected).await?;
     let op_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -259,6 +261,7 @@ async fn once(
     let mut warm_times = vec![];
     s3.reset_stats().await;
     for i in 0..warm {
+        s3.mark(&format!("{} {op} warm new keys", c.backend)).await;
         let t = Instant::now();
         run_op(opened.as_ref(), &ds, &c.backend, op, seed * 1000 + 1 + i as u64, expected).await?;
         warm_times.push(t.elapsed().as_secs_f64() * 1000.0);
@@ -269,6 +272,7 @@ async fn once(
     let mut repeat_times = vec![];
     s3.reset_stats().await;
     for _ in 0..warm {
+        s3.mark(&format!("{} {op} warm same keys", c.backend)).await;
         let t = Instant::now();
         run_op(opened.as_ref(), &ds, &c.backend, op, seed, expected).await?;
         repeat_times.push(t.elapsed().as_secs_f64() * 1000.0);
@@ -484,6 +488,7 @@ mod epochs {
             for e in 1..=n {
                 let rows = ds.epoch_batch(&ds.epoch_keys(e, updates, inserts), e);
                 s3.reset_stats().await;
+                s3.mark(&format!("{name} epoch {e}")).await;
                 let t = Instant::now();
                 writer.put(rows);
                 writer.checkpoint(e).await.with_context(|| format!("{name} epoch {e}"))?;

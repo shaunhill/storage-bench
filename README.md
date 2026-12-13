@@ -18,7 +18,8 @@ below:
 | `paimon-avro` | Avro (`file.format=avro`) | zstd level 1 | Same as `paimon-parquet`. |
 | `paimon-vortex` | Vortex 0.90 (`file.format=vortex`, paimon-rust `vortex` feature) | Vortex's own encodings (`file.compression` is ignored) | Same as `paimon-parquet`. |
 | `paimon-<format>-cached` | as above | as above | Plus `local-cache.enabled=true`, `local-cache.whitelist=*`, `local-cache.max-size=1 gb`. |
-| `slatedb` | SlateDB SSTs | SlateDB default | [SlateDB](https://slatedb.io) 0.18 `Db::open` with default settings (block size, block cache, compaction, WAL). Keyed state only. |
+| `parquet-segments-cached` | as `parquet-segments` | as `parquet-segments` | Plus decoded segments kept in memory between reads (segments never change). |
+| `slatedb` | SlateDB SSTs | SlateDB default | [SlateDB](https://slatedb.io) 0.18 with default settings (block size, block cache, compaction, WAL). Writers use `Db::open`; read-only processes (`once`) use `DbReader` with a managed checkpoint, so they neither fence the writer nor run a compactor. Scans read 1 MB ahead with 8 fetches in flight (`ScanOptions`; the default is one 4 KB block per request). Keyed state only. |
 
 ## Dataset and operations
 
@@ -80,6 +81,18 @@ child process, and prints a markdown table. Useful flags: `--backends arrow-file
 
 The simulator's knobs can be changed while it runs: `curl 'http://127.0.0.1:9000/__config?get_ms=30&mbps=50'`.
 Counters: `/__stats`, `/__reset`.
+
+To see where a run's time goes, set `BENCH_TRACE=1`: the bench marks each phase (open, cold op,
+warm ops, each epoch's stage and commit) in the simulator's request trace, and
+`python proxy/trace_report.py http://127.0.0.1:9000 --requests` prints, per phase, the
+requests, the **rounds** (sequential round trips on the critical path) and the **ideal ms** (that
+path at the configured latency and bandwidth alone). `/__trace?clear=1` empties the trace.
+`proxy/compare.py` runs the same cases with two or more binaries, alternating, and prints one
+table of medians and ranges.
+
+moto spends a few ms of Python CPU on every request, so requests queue once more than about 16
+run at once: 100 parallel GETs take about 650 ms where the ideal is 80 ms. Compare wall ms with
+ideal ms before trusting a number from wide fan-out.
 
 ## Running against real S3
 
@@ -253,6 +266,11 @@ compaction mode barely changes them; the 50-epoch rows show the effect. Results 
 - **Racing writers still both commit**: the fork build used here carries the compaction fix only,
   not the public conditional commit.
 
+### Slow paths
+
+[`results/profiling/`](results/profiling/) traces the cases that looked slower than 20 ms per
+request explains, says what limits each, and measures the fixes before and after.
+
 ### What each backend can do
 
 Each row is a use case the harness exercises end to end (`check` and `jobs`). "Not
@@ -301,7 +319,8 @@ possible" says why. The Paimon row holds for all four file formats, cached or no
 - Simulator only: moto adds its own overhead per request; latency and bandwidth are simulated.
 - Paimon is untuned: 16 fixed buckets, default file sizes, default compaction triggers, no snapshot
   expiry; the main comparison runs without compaction (see "Paimon compaction").
-- SlateDB runs on defaults, and the backend opens a writer even for reads.
+- SlateDB runs on defaults, apart from the scan read-ahead and a `DbReader` for read-only processes
+  (rows above were measured before those changes: a writer for reads, one block per request).
 - `parquet-segments` and `arrow-state` follow one existing design's storage code: the layout,
   the commit and compaction rules and the request pattern. They leave out column statistics,
   segment merging (`OPTIMIZE`) and reuse of exchange files as state changes.
