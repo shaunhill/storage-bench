@@ -3986,7 +3986,7 @@ dependencies = [
 [[package]]
 name = "paimon"
 version = "0.6.0"
-source = "git+https://github.com/shaunhill/paimon-rust?rev=8574e7272c7f55b56be3ca576f19b8ce59abdb43#8574e7272c7f55b56be3ca576f19b8ce59abdb43"
+source = "git+https://github.com/shaunhill/paimon-rust?rev=9dd5a7efe0876db77db54ea2878bd2b0d8290482#9dd5a7efe0876db77db54ea2878bd2b0d8290482"
 dependencies = [
  "apache-avro",
  "arrow-arith",

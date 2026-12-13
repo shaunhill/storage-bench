@@ -86,6 +86,10 @@ pub trait StateStore: Send + Sync {
     async fn create(&self, def: &TableDef) -> Result<()>;
     /// Open at checkpoint `at`, or at the latest when `None`.
     async fn open(&self, at: Option<CheckpointRef>) -> Result<Box<dyn State>>;
+    /// Open the latest state for reading only, beside a writer that may still be running.
+    async fn open_reader(&self) -> Result<Box<dyn State>> {
+        self.open(None).await
+    }
 }
 
 #[async_trait]

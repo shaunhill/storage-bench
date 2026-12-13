@@ -30,7 +30,7 @@ parquet = { version = "59", default-features = false, features = ["arrow"] }
 paimon = { version = "0.5.0", features = ["storage-s3"], optional = true }
 # paimon-rust with primary-key compaction for `rowkind.field` tables fixed; build with
 # `--no-default-features --features paimon-compaction,slatedb` to use it instead.
-paimon-fork = { package = "paimon", git = "https://github.com/shaunhill/paimon-rust", rev = "8574e7272c7f55b56be3ca576f19b8ce59abdb43", features = ["storage-s3"], optional = true }
+paimon-fork = { package = "paimon", git = "https://github.com/shaunhill/paimon-rust", rev = "9dd5a7efe0876db77db54ea2878bd2b0d8290482", features = ["storage-s3"], optional = true }
 slatedb = { version = "0.18.1", features = ["aws"], optional = true }
 object_store = { version = "0.14", features = ["aws"] }
 

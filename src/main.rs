@@ -250,7 +250,7 @@ async fn once(
     s3.reset_stats().await;
     s3.mark(&format!("{} open", c.backend)).await;
     let t0 = Instant::now();
-    let opened = b.open(None).await.context("open")?;
+    let opened = b.open_reader().await.context("open")?;
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     s3.mark(&format!("{} {op} cold", c.backend)).await;
     let t1 = Instant::now();

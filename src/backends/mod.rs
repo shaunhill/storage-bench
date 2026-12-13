@@ -14,7 +14,7 @@ use crate::storage::{StateStore, TableStore};
 use crate::table_state::TableState;
 
 pub fn names() -> Vec<&'static str> {
-    let mut v = vec!["arrow-files", "parquet-segments", "arrow-state"];
+    let mut v = vec!["arrow-files", "parquet-segments", "parquet-segments-cached", "arrow-state"];
     #[cfg(feature = "paimon-api")]
     v.extend(["paimon-parquet", "paimon-parquet-cached", "paimon-orc", "paimon-orc-cached", "paimon-avro", "paimon-avro-cached"]);
     #[cfg(feature = "paimon-compaction")]
@@ -40,6 +40,9 @@ pub fn state(name: &str, s3: &S3Config, prefix: &str) -> Result<Box<dyn StateSto
     Ok(match name {
         "arrow-files" => Box::new(TableState { store: arrow_files::ArrowFiles::new(s3, prefix)?, writer }),
         "parquet-segments" => Box::new(TableState { store: parquet_segments::ParquetSegments::new(s3, prefix)?, writer }),
+        "parquet-segments-cached" => {
+            Box::new(TableState { store: parquet_segments::ParquetSegments::new(s3, prefix)?.cached(), writer })
+        }
         "arrow-state" => Box::new(arrow_state::ArrowState::new(s3, prefix)?),
         #[cfg(feature = "paimon-api")]
         p if p.starts_with("paimon-") => Box::new(TableState { store: paimon(p, s3, prefix)?, writer }),
@@ -53,6 +56,7 @@ pub fn table(name: &str, s3: &S3Config, prefix: &str) -> Result<Option<Box<dyn T
     Ok(match name {
         "arrow-files" => Some(Box::new(arrow_files::ArrowFiles::new(s3, prefix)?)),
         "parquet-segments" => Some(Box::new(parquet_segments::ParquetSegments::new(s3, prefix)?)),
+        "parquet-segments-cached" => Some(Box::new(parquet_segments::ParquetSegments::new(s3, prefix)?.cached())),
         #[cfg(feature = "paimon-api")]
         p if p.starts_with("paimon-") => Some(Box::new(paimon(p, s3, prefix)?)),
         _ => None,

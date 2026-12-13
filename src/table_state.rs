@@ -24,14 +24,12 @@ impl<S: TableStore> StateStore for TableState<S> {
 
     async fn open(&self, at: Option<CheckpointRef>) -> Result<Box<dyn State>> {
         let table = self.store.open().await?;
-        let read_at = match &at {
-            Some(r) => ReadAt::Version(r.0.parse()?),
-            None => ReadAt::Latest,
-        };
         let head = match at {
             Some(r) => Some(r.0.parse()?),
             None => table.head().await?,
         };
+        // Reads pin the head found at open, so a table format need not find its latest version again on every read.
+        let read_at = head.map_or(ReadAt::Latest, ReadAt::Version);
         Ok(Box::new(OpenTableState { table, read_at, head, buffer: vec![], writer: self.writer.clone() }))
     }
 }
@@ -95,7 +93,7 @@ impl State for OpenTableState {
         crate::s3::mark("commit").await;
         let v = self.table.commit(vec![staged], self.head, key).await?;
         self.head = Some(v);
-        self.read_at = ReadAt::Latest;
+        self.read_at = ReadAt::Version(v);
         Ok(CheckpointRef(v.to_string()))
     }
 
