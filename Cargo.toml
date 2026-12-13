@@ -28,9 +28,15 @@ parquet = { version = "59", default-features = false, features = ["arrow"] }
 
 # Backends. Each is optional so a new backend can be added without the others.
 paimon = { version = "0.5.0", features = ["storage-s3"], optional = true }
+# paimon-rust with primary-key compaction for `rowkind.field` tables fixed; build with
+# `--no-default-features --features paimon-compaction,slatedb` to use it instead.
+paimon-fork = { package = "paimon", git = "https://github.com/shaunhill/paimon-rust", rev = "8574e7272c7f55b56be3ca576f19b8ce59abdb43", features = ["storage-s3"], optional = true }
 slatedb = { version = "0.18.1", features = ["aws"], optional = true }
 object_store = { version = "0.14", features = ["aws"] }
 
 [features]
 default = ["paimon", "slatedb", "vortex"]
-vortex = ["paimon", "paimon/vortex"]
+paimon = ["paimon-api", "dep:paimon"]
+paimon-compaction = ["paimon-api", "dep:paimon-fork"]
+paimon-api = []
+vortex = ["paimon-api", "paimon?/vortex", "paimon-fork?/vortex"]

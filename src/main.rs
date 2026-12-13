@@ -1,3 +1,6 @@
+#[cfg(all(feature = "paimon-compaction", not(feature = "paimon")))]
+extern crate paimon_fork as paimon;
+
 mod backends;
 mod check;
 mod dataset;

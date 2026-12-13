@@ -192,6 +192,67 @@ for each column are in the table at the top of this file.
 | Job checkpoint (state + cursor) | 644 | 373 | 68 | 1,554 | 1,060 | 1,568 | 1,085 | 1,570 | 1,069 | 1,676 | 1,163 | 38 |
 | Two writers race, one wins | pass | pass | n/a: state only | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | n/a: single writer |
 
+### Paimon compaction
+
+`paimon-rust` 0.5 skips compaction for primary-key tables that use `rowkind.field`, which every
+Paimon backend here does. These runs use a fork with that fixed (`paimon-compaction` feature,
+built from `paimon-rust` main plus the fix) and compare three modes:
+
+- **no compaction**: `write-only=true` and nothing else, as stock 0.5 behaves for these tables.
+- **inline**: the library default, `write-only=false`: each data commit compacts when its
+  triggers fire, with `write.compaction.parallelism=4`.
+- **every 10**: `write-only=true`, plus a separate compaction (plan, run the bucket tasks 4 at a
+  time, commit) after every 10th commit.
+
+Formats and other settings are as in the table at the top (Parquet zstd 1, Vortex 0.90, 16
+buckets, cache `local-cache.*` as above). Reads use a freshly loaded table (one commit), so the
+compaction mode barely changes them; the 50-epoch rows show the effect. Results are in
+[`results/compaction/`](results/compaction/).
+
+| Measurement (ms unless noted) | Parquet, no compaction | Parquet + cache, no compaction | Parquet, inline | Parquet + cache, inline | Parquet, every 10 | Parquet + cache, every 10 | Vortex, no compaction | Vortex + cache, no compaction | Vortex, inline | Vortex + cache, inline | Vortex, every 10 | Vortex + cache, every 10 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Fresh table (one commit, nothing to compact yet): cold open only | 139 | 161 | 138 | 162 | 138 | 160 | 136 | 162 | 142 | 161 | 139 | 164 |
+| Fresh table: cold 1-key lookup, read only | 179 | 243 | 180 | 246 | 181 | 250 | 158 | 254 | 157 | 255 | 158 | 255 |
+| Fresh table: cold 1-key lookup, open + read | 320 | 404 | 320 | 408 | 319 | 411 | 293 | 416 | 299 | 416 | 302 | 418 |
+| Fresh table: warm 1-key lookup, new key, read only | 177 | 102 | 177 | 101 | 179 | 103 | 152 | 104 | 153 | 104 | 157 | 105 |
+| Fresh table: warm 1-key lookup, same key again, read only | 150 | 74 | 149 | 74 | 151 | 75 | 153 | 76 | 154 | 75 | 156 | 74 |
+| Fresh table: cold 100-key lookup, read only | 256 | 317 | 248 | 311 | 254 | 311 | 207 | 304 | 213 | 310 | 210 | 301 |
+| Fresh table: cold 100-key lookup, open + read | 397 | 481 | 382 | 474 | 396 | 468 | 347 | 470 | 354 | 471 | 349 | 462 |
+| Fresh table: warm 100-key lookup, new keys, read only | 210 | 121 | 207 | 116 | 210 | 115 | 203 | 125 | 208 | 124 | 208 | 122 |
+| Fresh table: warm 100-key lookup, same keys again, read only | 215 | 117 | 210 | 119 | 207 | 116 | 205 | 122 | 206 | 124 | 205 | 121 |
+| Fresh table: cold range read of 1,000 keys, read only | 262 | 308 | 256 | 303 | 250 | 302 | 202 | 302 | 206 | 299 | 209 | 302 |
+| Fresh table: cold range read of 1,000 keys, open + read | 403 | 470 | 397 | 468 | 388 | 466 | 336 | 467 | 343 | 464 | 349 | 470 |
+| Fresh table: S3 GETs, cold 100-key lookup, open + read (count) | 39 | 23 | 39 | 23 | 40 | 24 | 23 | 23 | 23 | 23 | 24 | 24 |
+| During 50 epochs: write + checkpoint per epoch, median (inline includes its compaction) | 1,914 | 1,181 | 7,604 | 2,406 | 2,109 | 1,204 | 2,047 | 1,279 | 8,086 | 2,589 | 2,203 | 1,303 |
+| During 50 epochs: write + checkpoint per epoch, p95 | 2,571 | 1,195 | 12,401 | 2,701 | 10,925 | 3,725 | 2,698 | 1,308 | 12,356 | 2,777 | 10,364 | 3,999 |
+| During 50 epochs: write + checkpoint per epoch, max (every 10: a compaction epoch) | 2,632 | 1,240 | 13,028 | 2,765 | 15,185 | 4,115 | 2,789 | 1,319 | 12,856 | 2,862 | 14,097 | 4,360 |
+| During 50 epochs: write + checkpoint per epoch, mean (all compaction cost included) | 1,902 | 1,181 | 7,441 | 2,325 | 2,934 | 1,468 | 2,042 | 1,278 | 7,485 | 2,485 | 2,931 | 1,589 |
+| During 50 epochs: S3 PUTs per epoch (count) | 37 | 37 | 54 | 54 | 41 | 41 | 37 | 37 | 52 | 52 | 41 | 41 |
+| During 50 epochs: S3 GETs per epoch (count) | 66 | 9 | 350 | 36 | 178 | 27 | 66 | 9 | 328 | 36 | 160 | 27 |
+| 100k-row table before any epoch: cold 100-key lookup, read only | 236 | 294 | 242 | 285 | 237 | 283 | 194 | 288 | 196 | 288 | 192 | 286 |
+| 100k-row table before any epoch: cold 100-key lookup, open + read | 357 | 439 | 366 | 430 | 380 | 450 | 318 | 436 | 323 | 439 | 334 | 450 |
+| 100k-row table after 50 epochs (every 10 last compacted at epoch 50): cold 100-key lookup, read only | 5,444 | 3,381 | 1,124 | 1,546 | 649 | 977 | 3,002 | 3,381 | 894 | 1,551 | 594 | 997 |
+| 100k-row table after 50 epochs (every 10 last compacted at epoch 50): cold 100-key lookup, open + read | 5,565 | 3,526 | 1,247 | 1,691 | 791 | 1,138 | 3,126 | 3,529 | 1,021 | 1,704 | 740 | 1,166 |
+| After 50 epochs: objects stored (count; replaced files are never deleted, paimon-rust has no snapshot expiry) | 1041 | 1041 | 1520 | 1520 | 1161 | 1161 | 1041 | 1041 | 1495 | 1495 | 1161 | 1161 |
+| After 50 epochs: MB stored (same reason) | 6.0 | 6.0 | 12.7 | 12.7 | 11.8 | 11.8 | 15.5 | 15.5 | 29.9 | 29.9 | 26.4 | 26.4 |
+| Streaming job, 20 versions: read one version's changes | 281 | 186 | 240 | 142 | 251 | 145 | 254 | 208 | 250 | 162 | 253 | 170 |
+| Streaming job, 20 versions: checkpoint state + cursor (every 10: compaction every 10th) | 1,465 | 1,053 | 2,764 | 1,300 | 1,563 | 1,095 | 1,644 | 1,228 | 2,818 | 1,457 | 1,676 | 1,213 |
+| Contract check: two writers race, one wins | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit | fail: both commit |
+
+- **Compaction cuts the 50-epoch 100-key lookup from 5.6 s to 0.8 s** (Parquet, every 10) and
+  from 3.1 s to 0.7 s (Vortex, every 10). Inline lands between, at 1.0 to 1.2 s.
+- **Inline compaction makes every commit slow**: 7.4 s per epoch on average without the cache
+  (350 GETs per commit) and 2.3 s with it, against 1.9 s and 1.2 s with no compaction.
+- **Every 10 keeps ordinary epochs cheap** (median 2.1 s uncached, 1.2 s cached) and pays on the
+  compaction epoch (up to 15 s uncached, 4 s cached); spread over all epochs that is 2.9 s and
+  1.5 s.
+- **The cache slows a cold lookup after many epochs** (1.1 s against 0.8 s, every 10): in a fresh
+  process the cache starts empty and filling it costs more than it saves on one read.
+- **Storage keeps growing**: nothing expires old snapshots or deletes replaced files, so objects
+  and bytes rise with compaction. Snapshot expiry is not part of these runs.
+- **Racing writers still both commit**: the fork build used here carries the compaction fix only,
+  not the public conditional commit.
+
 ### What each backend can do
 
 Each row is a use case the harness exercises end to end (`check` and `jobs`). "Not
@@ -231,14 +292,15 @@ possible" says why. The Paimon row holds for all four file formats, cached or no
   costs about 20 ms more to open and up to 70 ms more on the first cold read, except for ORC, where
   it cuts a 100-key lookup from 151 GETs to 39, and every
   format writes an epoch in about 1.1 s instead of about 1.9 s.
-- **The table formats don't compact here, so reads decay.** After 50 epochs a 100-key lookup is
+- **Without compaction the table formats decay** (see "Paimon compaction" for Paimon with it). After 50 epochs a 100-key lookup is
   5 to 33 times slower on `arrow-files`, `parquet-segments` and every Paimon variant. SlateDB and
   `arrow-state` stay within 1.2×.
 
 ### Caveats
 
 - Simulator only: moto adds its own overhead per request; latency and bandwidth are simulated.
-- Paimon is untuned: no compaction during writes, 16 fixed buckets, default file sizes.
+- Paimon is untuned: 16 fixed buckets, default file sizes, default compaction triggers, no snapshot
+  expiry; the main comparison runs without compaction (see "Paimon compaction").
 - SlateDB runs on defaults, and the backend opens a writer even for reads.
 - `parquet-segments` and `arrow-state` follow one existing design's storage code: the layout,
   the commit and compaction rules and the request pattern. They leave out column statistics,
