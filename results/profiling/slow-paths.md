@@ -6,7 +6,7 @@ Storage: local S3 simulator (moto) on the same machine: 20.0 ms per GET/HEAD, 30
 
 | Row (when measured) | Before ms | After ms | Requests before → after | What limits it | Fix, where | Size |
 | --- | --- | --- | --- | --- | --- | --- |
-| Paimon Parquet commit: one epoch's write, median of 10 epochs | 1,262 (1,257–1,266) | 898 (890–899) | per epoch 26 GET, 21 HEAD, 37 PUT → 25 GET, 20 HEAD, 37 PUT | Commit made 42 requests in 42 rounds. 16 were file-exists HEADs, one per bucket file, one after another (about 380 ms) | Fork: the HEADs run concurrently, as Java does ([fork PR](#)). Bench: one head lookup instead of two. Now 24 rounds | S |
+| Paimon Parquet commit: one epoch's write, median of 10 epochs | 1,262 (1,257–1,266) | 898 (890–899) | per epoch 26 GET, 21 HEAD, 37 PUT → 25 GET, 20 HEAD, 37 PUT | Commit made 42 requests in 42 rounds. 16 were file-exists HEADs, one per bucket file, one after another (about 380 ms) | Fork: the HEADs run concurrently, as Java does ([fork PR 3](https://github.com/shaunhill/paimon-rust/pull/3)). Bench: one head lookup instead of two. Now 24 rounds | S |
 | Same, bench fixes only | 1,262 (1,257–1,266) | 1,218 (1,203–1,235) | as above | as above | Bench only | S |
 | Paimon Parquet commit, what is left after the fix | | 898 | 24 rounds | Manifests are read and written one at a time, and the manifest list is read twice | Library, not done | M |
 | Paimon Parquet 1-key lookup: same key again, warm, no cache | 142 (141–143) | 98 (97–100) | per read 6 GET, 1 HEAD → 5 GET | Every read found the latest snapshot again (LATEST hint, HEAD probe), then re-read the manifest list and manifests | Bench: reads pin the snapshot the state opened at. Manifests are still re-read; the `-cached` backends keep them (config) | S |
